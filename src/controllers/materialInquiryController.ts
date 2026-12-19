@@ -4,6 +4,7 @@ import { AuthRequest } from '../middleware/auth';
 import Supplier from '../models/Supplier';
 import { notifyMaterialInquiryViaWhatsApp } from '../utils/whatsappService';
 import { routeInquiryToSuppliers } from '../services/inquiryRoutingService';
+import { notifyInquirySubmitted, notifyInquiryStatusChanged, notifyInquiryQuoteAdded } from '../utils/notifications';
 
 // Public: Submit a new material inquiry (bulk order)
 export const submitMaterialInquiry = async (req: Request, res: Response) => {
@@ -140,6 +141,9 @@ export const submitMaterialInquiry = async (req: Request, res: Response) => {
         console.log('Note: Inquiry was saved successfully despite routing error\n');
       }
     })(); // FIRE AND FORGET - don't await
+
+    // Email confirmation to buyer + alert to admins (non-blocking)
+    notifyInquirySubmitted(savedInquiry);
 
     res.status(201).json({
       success: true,
@@ -299,12 +303,15 @@ export const updateInquiryStatus = async (req: AuthRequest, res: Response) => {
       });
     }
 
+    const previousStatus = inquiry.status;
     if (status) inquiry.status = status;
     if (adminNotes !== undefined) inquiry.adminNotes = adminNotes;
     if (internalNotes !== undefined) inquiry.internalNotes = internalNotes;
     if (priority) inquiry.priority = priority;
 
     await inquiry.save();
+
+    notifyInquiryStatusChanged(inquiry, previousStatus);
 
     res.json({
       success: true,
@@ -335,9 +342,12 @@ export const assignInquiry = async (req: AuthRequest, res: Response) => {
       });
     }
 
+    const previousStatus = inquiry.status;
     inquiry.assignedTo = assignedTo;
     inquiry.status = 'under_review';
     await inquiry.save();
+
+    notifyInquiryStatusChanged(inquiry, previousStatus);
 
     res.json({
       success: true,
@@ -394,6 +404,8 @@ export const addSupplierQuote = async (req: AuthRequest, res: Response) => {
     inquiry.status = 'quoted';
     await inquiry.save();
 
+    notifyInquiryQuoteAdded(inquiry, { quotedPrice, validUntil });
+
     res.json({
       success: true,
       message: 'Supplier quote added successfully',
@@ -435,6 +447,7 @@ export const updateQuoteStatus = async (req: AuthRequest, res: Response) => {
     }
 
     quote.status = status;
+    const previousStatus = inquiry.status;
 
     if (status === 'accepted') {
       inquiry.status = 'accepted';
@@ -447,6 +460,8 @@ export const updateQuoteStatus = async (req: AuthRequest, res: Response) => {
     }
 
     await inquiry.save();
+
+    notifyInquiryStatusChanged(inquiry, previousStatus);
 
     res.json({
       success: true,

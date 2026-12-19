@@ -3,6 +3,9 @@ import Supplier from '../models/Supplier';
 import Product from '../models/Product';
 import { sendEmail } from '../config/email';
 import { approvalEmailTemplate, rejectionEmailTemplate } from '../utils/emailTemplates';
+import { notifyProductApproved, notifyProductRejected } from '../utils/notifications';
+
+const SUPPLIER_PORTAL_URL = (process.env.SUPPLIER_PORTAL_URL || 'https://ritzyardseller.com').replace(/\/$/, '');
 
 interface AuthRequest extends Request {
   admin?: any;
@@ -121,9 +124,9 @@ export const approveSupplier = async (req: AuthRequest, res: Response) => {
     // Send approval email
     let emailSent = false;
     try {
-      const setupPasswordUrl = `${process.env.FRONTEND_URL || 'http://localhost:8081'}/supplier/login`;
-      const emailHtml = approvalEmailTemplate(supplier.companyName, setupPasswordUrl);
-      emailSent = await sendEmail(supplier.email, 'Supplier Application Approved - Setup Your Account', emailHtml);
+      const loginUrl = `${SUPPLIER_PORTAL_URL}/login`;
+      const emailHtml = approvalEmailTemplate(supplier.companyName, loginUrl);
+      emailSent = await sendEmail(supplier.email, 'Your RitzYard supplier account is approved', emailHtml);
     } catch (emailError) {
       console.error('Failed to send approval email:', emailError);
       // Don't fail the approval if email fails
@@ -167,9 +170,9 @@ export const rejectSupplier = async (req: AuthRequest, res: Response) => {
     // Send rejection email
     let emailSent = false;
     try {
-      const reapplyUrl = `${process.env.FRONTEND_URL || 'http://localhost:8081'}/supplier/onboarding`;
+      const reapplyUrl = `${SUPPLIER_PORTAL_URL}/onboarding`;
       const emailHtml = rejectionEmailTemplate(supplier.companyName, reason, reapplyUrl);
-      emailSent = await sendEmail(supplier.email, 'Supplier Application Update', emailHtml);
+      emailSent = await sendEmail(supplier.email, 'Update on your RitzYard supplier application', emailHtml);
     } catch (emailError) {
       console.error('Failed to send rejection email:', emailError);
       // Don't fail the rejection if email fails
@@ -273,7 +276,10 @@ export const approveProduct = async (req: AuthRequest, res: Response) => {
     }
     
     product.status = 'active';
+    product.rejectionReason = undefined;
     await product.save();
+
+    notifyProductApproved(product);
     
     res.json({
       success: true,
@@ -296,7 +302,10 @@ export const rejectProduct = async (req: AuthRequest, res: Response) => {
     }
     
     product.status = 'rejected';
+    if (reason) product.rejectionReason = reason;
     await product.save();
+
+    notifyProductRejected(product, reason);
     
     res.json({
       success: true,

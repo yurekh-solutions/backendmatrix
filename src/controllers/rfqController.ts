@@ -3,6 +3,7 @@ import RFQ from '../models/RFQ';
 import { AuthRequest } from '../middleware/auth';
 import { notifyRFQViaWhatsApp, sendRFQToWhatsApp } from '../utils/whatsappService';
 import { routeInquiryToSuppliers } from '../services/inquiryRoutingService';
+import { notifyRFQSubmitted, notifyRFQApproved, notifyRFQRejected, notifyRFQSupplierQuoted } from '../utils/notifications';
 
 // Customer: Submit RFQ
 export const submitRFQ = async (req: Request, res: Response) => {
@@ -104,6 +105,9 @@ export const submitRFQ = async (req: Request, res: Response) => {
       }
     })(); // FIRE AND FORGET
 
+    // Email confirmation to buyer + alert to admins (non-blocking)
+    notifyRFQSubmitted(rfqs);
+
     res.status(201).json({
       success: true,
       message: `RFQ submitted successfully for ${rfqs.length} product(s). We will contact you soon via WhatsApp.`,
@@ -192,6 +196,8 @@ export const respondToRFQ = async (req: AuthRequest, res: Response) => {
     rfq.status = 'quoted';
     await rfq.save();
 
+    notifyRFQSupplierQuoted(rfq, req.supplier?.companyName);
+
     res.json({
       success: true,
       message: 'Quote submitted successfully',
@@ -250,7 +256,7 @@ export const approveRFQ = async (req: AuthRequest, res: Response) => {
     rfq.status = 'accepted';
     await rfq.save();
 
-    // TODO: Send WhatsApp notification to customer
+    notifyRFQApproved(rfq);
 
     res.json({
       success: true,
@@ -294,7 +300,7 @@ export const rejectRFQ = async (req: AuthRequest, res: Response) => {
     }
     await rfq.save();
 
-    // TODO: Send WhatsApp notification to customer
+    notifyRFQRejected(rfq, reason);
 
     res.json({
       success: true,

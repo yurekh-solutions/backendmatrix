@@ -1,70 +1,128 @@
-export const approvalEmailTemplate = (companyName: string, dashboardUrl: string) => `
-<!DOCTYPE html>
-<html>
-<head>
-  <style>
-    body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-    .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-    .header { background: linear-gradient(135deg, #D2691E 0%, #8B4513 100%); color: white; padding: 30px; text-align: center; }
-    .content { background: #f9f9f9; padding: 30px; }
-    .button { display: inline-block; background: #D2691E; color: white; padding: 12px 30px; text-decoration: none; border-radius: 5px; margin-top: 20px; }
-    .footer { text-align: center; padding: 20px; color: #666; font-size: 12px; }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <div class="header">
-      <h1>🎉 Supplier Application Approved!</h1>
-    </div>
-    <div class="content">
-      <h2>Congratulations ${companyName}!</h2>
-      <p>We are pleased to inform you that your supplier application has been <strong>approved</strong>.</p>
-      <p>You can now access your supplier dashboard to manage your profile, view orders, and track business activities.</p>
-      <a href="${dashboardUrl}" class="button">Access Your Dashboard</a>
-      <p style="margin-top: 30px;">If you have any questions, feel free to contact our support team.</p>
-    </div>
-    <div class="footer">
-      <p>© ${new Date().getFullYear()} MatrixYuvraj. All rights reserved.</p>
-    </div>
-  </div>
-</body>
-</html>
-`;
+const BRAND = '#B4532A';
+const BRAND_DARK = '#7A3419';
 
-export const rejectionEmailTemplate = (companyName: string, reason: string, reapplyUrl: string) => `
-<!DOCTYPE html>
-<html>
+const TONES = {
+  success: { accent: '#15803D', bg: '#F0FDF4', border: '#BBF7D0' },
+  info: { accent: BRAND, bg: '#FFF7ED', border: '#FED7AA' },
+  warning: { accent: '#B91C1C', bg: '#FEF2F2', border: '#FECACA' },
+};
+
+export type EmailTone = keyof typeof TONES;
+
+// Escape user-supplied values before placing them in HTML
+export const escapeHtml = (value: unknown): string =>
+  String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+export interface NotificationEmailOptions {
+  title: string;
+  greeting?: string;
+  intro: string;
+  details?: Array<[string, unknown]>;
+  note?: string;
+  noteLabel?: string;
+  ctaText?: string;
+  ctaUrl?: string;
+  tone?: EmailTone;
+  footerText?: string;
+}
+
+/**
+ * Shared RitzYard transactional email layout.
+ * Inline styles only, so it renders the same in Gmail, Outlook and mobile clients.
+ * `intro` may contain trusted HTML; every other value is escaped.
+ */
+export const notificationEmailTemplate = ({
+  title,
+  greeting,
+  intro,
+  details = [],
+  note,
+  noteLabel = 'Note',
+  ctaText,
+  ctaUrl,
+  tone = 'info',
+  footerText = 'You are receiving this email because of your activity on RitzYard.',
+}: NotificationEmailOptions) => {
+  const t = TONES[tone];
+  const rows = details
+    .filter(([, value]) => value !== undefined && value !== null && String(value).trim() !== '')
+    .map(
+      ([label, value]) => `
+          <tr>
+            <td style="padding:10px 14px;border-bottom:1px solid #F1E7E1;color:#7C6F68;font-size:13px;width:40%;vertical-align:top;">${escapeHtml(label)}</td>
+            <td style="padding:10px 14px;border-bottom:1px solid #F1E7E1;color:#2B211C;font-size:14px;font-weight:600;vertical-align:top;">${escapeHtml(value)}</td>
+          </tr>`
+    )
+    .join('');
+
+  return `<!DOCTYPE html>
+<html lang="en">
 <head>
-  <style>
-    body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-    .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-    .header { background: #dc3545; color: white; padding: 30px; text-align: center; }
-    .content { background: #f9f9f9; padding: 30px; }
-    .reason { background: #fff3cd; border-left: 4px solid #ffc107; padding: 15px; margin: 20px 0; }
-    .button { display: inline-block; background: #D2691E; color: white; padding: 12px 30px; text-decoration: none; border-radius: 5px; margin-top: 20px; }
-    .footer { text-align: center; padding: 20px; color: #666; font-size: 12px; }
-  </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${escapeHtml(title)}</title>
 </head>
-<body>
-  <div class="container">
-    <div class="header">
-      <h1>Supplier Application Update</h1>
-    </div>
-    <div class="content">
-      <h2>Dear ${companyName},</h2>
-      <p>Thank you for your interest in becoming a supplier partner with MatrixYuvraj.</p>
-      <p>After careful review, we regret to inform you that we cannot proceed with your application at this time.</p>
-      <div class="reason">
-        <strong>Reason for rejection:</strong><br>
-        ${reason}
-      </div>
-      <p>You are welcome to reapply after addressing the mentioned concerns.</p>
-      <a href="${reapplyUrl}" class="button">Reapply Now</a>
-    </div>
-    <div class="footer">
-      <p>© ${new Date().getFullYear()} MatrixYuvraj. All rights reserved.</p>
-    </div>
-  </div>
+<body style="margin:0;padding:0;background:#F6F1EE;font-family:Arial,Helvetica,sans-serif;color:#2B211C;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#F6F1EE;padding:24px 12px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;background:#FFFFFF;border-radius:14px;overflow:hidden;border:1px solid #EADBD2;">
+          <tr>
+            <td style="background:${BRAND};background:linear-gradient(135deg,${BRAND} 0%,${BRAND_DARK} 100%);padding:22px 28px;">
+              <div style="font-size:22px;font-weight:700;color:#FFFFFF;letter-spacing:0.3px;">RitzYard</div>
+              <div style="font-size:12px;color:#FBE3D6;margin-top:2px;">Where Value Meets Velocity</div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:28px;">
+              <div style="display:inline-block;background:${t.bg};border:1px solid ${t.border};color:${t.accent};font-size:12px;font-weight:700;padding:5px 12px;border-radius:999px;text-transform:uppercase;letter-spacing:0.5px;">${escapeHtml(title)}</div>
+              ${greeting ? `<p style="font-size:16px;margin:20px 0 6px;">${escapeHtml(greeting)}</p>` : ''}
+              <p style="font-size:15px;line-height:1.6;margin:${greeting ? '0' : '20px'} 0 18px;color:#4A3D36;">${intro}</p>
+              ${rows ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #F1E7E1;border-radius:10px;border-collapse:separate;overflow:hidden;margin:6px 0 18px;">${rows}</table>` : ''}
+              ${note ? `<div style="background:${t.bg};border-left:4px solid ${t.accent};padding:12px 16px;border-radius:6px;margin:0 0 18px;font-size:14px;line-height:1.5;"><strong>${escapeHtml(noteLabel)}:</strong><br>${escapeHtml(note)}</div>` : ''}
+              ${ctaText && ctaUrl ? `<table role="presentation" cellpadding="0" cellspacing="0" style="margin:8px 0 4px;"><tr><td style="background:${BRAND};border-radius:8px;"><a href="${escapeHtml(ctaUrl)}" style="display:inline-block;padding:12px 26px;color:#FFFFFF;font-size:14px;font-weight:700;text-decoration:none;">${escapeHtml(ctaText)}</a></td></tr></table>` : ''}
+              <p style="font-size:13px;line-height:1.6;color:#7C6F68;margin:22px 0 0;">Need help? Reply to this email or write to <a href="mailto:support@ritzyard.ai" style="color:${BRAND};">support@ritzyard.ai</a>.</p>
+            </td>
+          </tr>
+          <tr>
+            <td style="background:#FBF7F5;padding:16px 28px;border-top:1px solid #F1E7E1;font-size:11px;line-height:1.6;color:#9A8B83;">
+              ${escapeHtml(footerText)}<br>
+              &copy; ${new Date().getFullYear()} RitzYard &middot; 01 RR DM Road, Vakola Bridge, Santacruz, Mumbai 400055
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
 </body>
-</html>
-`;
+</html>`;
+};
+
+export const approvalEmailTemplate = (companyName: string, dashboardUrl: string) =>
+  notificationEmailTemplate({
+    title: 'Application approved',
+    tone: 'success',
+    greeting: `Congratulations ${companyName}!`,
+    intro:
+      'Your supplier application has been <strong>approved</strong>. You can now sign in to the RitzYard Supplier Portal to list products, receive buyer inquiries and manage orders.',
+    ctaText: 'Sign in to your dashboard',
+    ctaUrl: dashboardUrl,
+  });
+
+export const rejectionEmailTemplate = (companyName: string, reason: string, reapplyUrl: string) =>
+  notificationEmailTemplate({
+    title: 'Application update',
+    tone: 'warning',
+    greeting: `Dear ${companyName},`,
+    intro:
+      'Thank you for applying to become a RitzYard supplier partner. After review, we are unable to approve your application at this time.',
+    note: reason,
+    noteLabel: 'Reason',
+    ctaText: 'Update and reapply',
+    ctaUrl: reapplyUrl,
+  });

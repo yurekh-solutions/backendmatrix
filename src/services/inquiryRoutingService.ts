@@ -14,6 +14,7 @@ import Product from '../models/Product';
 import Lead from '../models/Lead';
 import { generateWhatsAppWebURL } from '../utils/whatsappService';
 import { emitNewLead } from '../sockets/chatSocket';
+import { notifySupplierNewLead } from '../utils/notifications';
 import mongoose from 'mongoose';
 
 interface MaterialItem {
@@ -241,6 +242,12 @@ export async function createLeadsForSuppliers(
         // WebSocket emit is best-effort; never fail lead creation if it errors
         console.warn(`⚠️  Could not emit lead:new for ${supplier.companyName}:`, wsErr.message);
       }
+
+      // Step 3: Email the supplier (non-blocking, buyer contact details are never included)
+      notifySupplierNewLead(
+        { email: supplier.email, companyName: supplier.companyName },
+        { inquiryNumber: inquiry.inquiryNumber, deliveryLocation: inquiry.deliveryLocation, materials: inquiry.materials }
+      );
 
     } catch (error: any) {
       console.error(`❌ Failed to create lead for ${supplier.companyName}:`, error.message);

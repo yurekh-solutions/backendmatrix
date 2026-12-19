@@ -8,6 +8,7 @@ import path from 'path';
 import bcrypt from 'bcryptjs';
 import cloudinary from '../config/cloudinary';
 import { generateWhatsAppWebURL } from '../utils/whatsappService';
+import { notifySupplierApplicationReceived } from '../utils/notifications';
 
 // RitzYard admin WhatsApp number for all notifications
 const RITZYARD_ADMIN_PHONE = process.env.RITZYARD_ADMIN_PHONE || '919136242706';
@@ -210,6 +211,7 @@ export const submitOnboarding = async (req: Request, res: Response) => {
     }
     
     console.log('✅ Supplier application submitted successfully:', supplier._id);
+    if (supplier) notifySupplierApplicationReceived(supplier, !!existingSupplier);
     res.status(201).json({
       success: true,
       message: 'Supplier onboarding application submitted successfully',

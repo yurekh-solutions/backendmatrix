@@ -4,6 +4,7 @@ import RFQ from '../models/RFQ';
 import MaterialInquiry from '../models/MaterialInquiry';
 import Inventory from '../models/Inventory';
 import { AuthRequest } from '../middleware/auth';
+import { notifyOrderCreated, notifyOrderStatusChanged } from '../utils/notifications';
 
 // Convert RFQ to Order
 export const convertRFQToOrder = async (req: AuthRequest, res: Response) => {
@@ -103,6 +104,9 @@ export const convertRFQToOrder = async (req: AuthRequest, res: Response) => {
       // Don't fail the order creation if inventory update fails
     }
 
+    // Email order confirmation to buyer + assignment to supplier (non-blocking)
+    notifyOrderCreated(order);
+
     // TODO: Send WhatsApp notifications
     // await sendOrderConfirmationToCustomer(order);
     // await sendOrderNotificationToSupplier(order);
@@ -195,6 +199,8 @@ export const convertMaterialInquiryToOrder = async (req: AuthRequest, res: Respo
     }
 
     await inquiry.save();
+
+    notifyOrderCreated(order);
 
     res.status(201).json({
       success: true,
@@ -362,6 +368,7 @@ export const updateOrderStatus = async (req: AuthRequest, res: Response) => {
     }
 
     // Update order
+    const previousStatus = order.status;
     order.status = status;
     if (trackingNumber) order.trackingNumber = trackingNumber;
     if (notes) order.adminNotes = notes;
@@ -427,6 +434,8 @@ export const updateOrderStatus = async (req: AuthRequest, res: Response) => {
     }
 
     await order.save();
+
+    notifyOrderStatusChanged(order, previousStatus);
 
     // TODO: Send WhatsApp notification to customer
     // await sendOrderStatusUpdate(order);

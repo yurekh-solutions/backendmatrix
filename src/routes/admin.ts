@@ -29,6 +29,7 @@ import { getAllRFQs, approveRFQ, rejectRFQ, deleteRFQ } from '../controllers/rfq
 import { authenticateAdmin } from '../middleware/auth';
 import Lead from '../models/Lead';
 import { generateWhatsAppWebURL } from '../utils/whatsappService';
+import { notifyLeadQuoteApproved } from '../utils/notifications';
 
 const RITZYARD_ADMIN_PHONE = process.env.RITZYARD_ADMIN_PHONE || '919136242706';
 
@@ -113,6 +114,8 @@ router.post('/leads/:id/approve-quote', async (req: any, res: any) => {
     (lead as any).quoteStatus = 'approved';
     lead.status = 'qualified';
     await lead.save();
+    // Email the real buyer (lead email is masked, so it is resolved via inquiryRef)
+    notifyLeadQuoteApproved(lead);
     // Log WhatsApp URL to notify buyer (admin will copy and send)
     const buyerMsg = `Hi ${lead.name}, your inquiry has received a quote from ${(lead as any).supplierId?.companyName || 'a verified supplier'} on RitzYard. Please check your inquiry status at ritzyard.com/track-inquiry`;
     const waUrl = generateWhatsAppWebURL(RITZYARD_ADMIN_PHONE, buyerMsg);
