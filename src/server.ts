@@ -173,7 +173,7 @@ app.get('/api/health', (req: Request, res: Response) => {
     message: 'Supplier Onboarding API is running',
     timestamp: new Date().toISOString(),
     environment: process.env.NODE_ENV || 'development',
-    apiUrl: process.env.API_URL || 'not-configured'
+    apiUrl: process.env.API_URL || process.env.RENDER_EXTERNAL_URL || 'not-configured'
   });
 });
 

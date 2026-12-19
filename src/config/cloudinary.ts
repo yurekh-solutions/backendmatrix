@@ -68,7 +68,7 @@ if (isCloudinaryConfigured) {
 export const uploadToCloudinary = async (filePath: string, folder: string = 'uploads'): Promise<string> => {
   if (!isCloudinaryConfigured) {
     // Return local file path if Cloudinary not configured
-    const apiUrl = process.env.API_URL || 'http://localhost:5000';
+    const apiUrl = process.env.API_URL || process.env.RENDER_EXTERNAL_URL || 'http://localhost:5000';
     const relativePath = filePath.replace(uploadDir, '').replace(/\\/g, '/');
     return `${apiUrl}/uploads${relativePath}`;
   }

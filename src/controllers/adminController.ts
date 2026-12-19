@@ -234,7 +234,7 @@ export const getAllProducts = async (req: AuthRequest, res: Response) => {
     const total = await Product.countDocuments(query);
     
     // Convert relative image paths to absolute URLs
-    const apiUrl = process.env.API_URL || 'http://localhost:5000';
+    const apiUrl = process.env.API_URL || process.env.RENDER_EXTERNAL_URL || 'http://localhost:5000';
     const productsWithFullImageUrls = products.map(product => {
       const productObj = product.toObject();
       if (productObj.image) {

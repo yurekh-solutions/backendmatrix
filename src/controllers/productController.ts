@@ -83,7 +83,7 @@ export const addProduct = async (req: AuthRequest, res: Response) => {
         
         // If still no URL but we have filename, construct it
         if (!imageUrl && (req.file as any).filename) {
-          const apiUrl = process.env.API_URL || 'http://localhost:5000';
+          const apiUrl = process.env.API_URL || process.env.RENDER_EXTERNAL_URL || 'http://localhost:5000';
           imageUrl = `${apiUrl}/uploads/${(req.file as any).filename}`;
         }
         
@@ -230,7 +230,7 @@ export const getSupplierProducts = async (req: AuthRequest, res: Response) => {
 
     // No need to modify Cloudinary URLs - they're already absolute
     // Only convert old relative paths if they exist
-    const apiUrl = process.env.API_URL || 'http://localhost:5000';
+    const apiUrl = process.env.API_URL || process.env.RENDER_EXTERNAL_URL || 'http://localhost:5000';
     const productsWithFullImageUrls = products.map(product => {
       const productObj = product.toObject();
       
@@ -338,7 +338,7 @@ export const getAllProducts = async (req: any, res: Response) => {
       .sort({ createdAt: -1 });
 
     // Convert relative image paths to absolute URLs
-    const apiUrl = process.env.API_URL || 'http://localhost:5000';
+    const apiUrl = process.env.API_URL || process.env.RENDER_EXTERNAL_URL || 'http://localhost:5000';
     const productsWithFullImageUrls = products.map(product => {
       const productObj = product.toObject();
       
@@ -396,7 +396,7 @@ export const getProductById = async (req: any, res: Response) => {
       const cleanPath = sanitizeImagePath(productObj.image);
       // Then ensure it's absolute
       if (!cleanPath.startsWith('http')) {
-        const apiUrl = process.env.API_URL || 'http://localhost:5000';
+        const apiUrl = process.env.API_URL || process.env.RENDER_EXTERNAL_URL || 'http://localhost:5000';
         productObj.image = `${apiUrl}${cleanPath.startsWith('/') ? '' : '/'}${cleanPath}`;
       } else {
         productObj.image = cleanPath;
