@@ -387,7 +387,7 @@ const getRecoveryOrigin = (role: RecoveryRole) => {
   }
 };
 
-const sendPasswordChangedEmail = (role: RecoveryRole, email: string, name?: string) => {
+const sendPasswordChangedEmail = (role: RecoveryRole, email: string) => {
   const portal = recoveryPortals[role];
   const loginUrl = new URL('/login', getRecoveryOrigin(role) || portal.origin);
 
@@ -396,7 +396,6 @@ const sendPasswordChangedEmail = (role: RecoveryRole, email: string, name?: stri
     `Password Reset Successful - ${portal.name}`,
     notificationEmailTemplate({
       title: 'Password changed',
-      greeting: name?.trim() ? `Hello ${name.trim()},` : undefined,
       intro: `Your ${portal.name} password has been changed. You can now sign in with your new password.`,
       ctaText: 'Sign in',
       ctaUrl: loginUrl.toString(),
@@ -538,7 +537,7 @@ export const resetPassword = async (req: Request, res: Response) => {
     await supplier.save();
 
     // Send confirmation email
-    await sendPasswordChangedEmail('supplier', email, supplier.contactPerson);
+    await sendPasswordChangedEmail('supplier', email);
 
     return res.status(200).json({
       success: true,
@@ -604,7 +603,7 @@ export const resetUserPassword = async (req: Request, res: Response) => {
     await user.save();
 
     // Send confirmation email
-    await sendPasswordChangedEmail('buyer', email, user.name);
+    await sendPasswordChangedEmail('buyer', email);
 
     return res.status(200).json({
       success: true,
