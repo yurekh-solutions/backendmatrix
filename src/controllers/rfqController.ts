@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import RFQ from '../models/RFQ';
+import { normalizeStockUnit, validStockQuantity } from '../models/Inventory';
 import { AuthRequest } from '../middleware/auth';
 import { notifyRFQViaWhatsApp, sendRFQToWhatsApp } from '../utils/whatsappService';
 import { routeInquiryToSuppliers } from '../services/inquiryRoutingService';
@@ -11,11 +12,16 @@ export const submitRFQ = async (req: Request, res: Response) => {
     const { customerName, company, location, email, phone, items, totalItems } = req.body;
 
     // Validate required fields
-    if (!customerName || !email || !phone || !items || items.length === 0) {
+    if (!customerName || !email || !phone || !location || !Array.isArray(items) || items.length === 0 || items.length > 100) {
       return res.status(400).json({
         success: false,
-        message: 'Missing required fields: customerName, email, phone, items'
+        message: 'Provide name, email, phone, delivery location, and up to 100 line items.'
       });
+    }
+
+    const normalizedItems = items.map(item => ({ ...item, unit: normalizeStockUnit(item?.unit ?? 'MT') }));
+    if (normalizedItems.some(item => !item.productName || !item.category || !item.unit || !validStockQuantity(item.quantity) || item.quantity <= 0)) {
+      return res.status(400).json({ success: false, message: 'Every RFQ line needs a positive quantity and a supported unit.' });
     }
 
     // Helper: save a single RFQ item with duplicate-key retry
@@ -26,7 +32,7 @@ export const submitRFQ = async (req: Request, res: Response) => {
         productCategory: item.category,
         productName: item.productName,
         quantity: item.quantity,
-        unit: 'MT',
+        unit: item.unit,
         status: 'pending',
       });
       try {
@@ -49,7 +55,7 @@ export const submitRFQ = async (req: Request, res: Response) => {
 
     // Save items sequentially to avoid race conditions
     const rfqs: any[] = [];
-    for (const item of items) {
+    for (const item of normalizedItems) {
       const saved = await saveRFQItem(item);
       rfqs.push(saved);
     }
@@ -81,11 +87,11 @@ export const submitRFQ = async (req: Request, res: Response) => {
       try {
         console.log('\n🚀 Routing RFQ to matching suppliers...');
         // Convert RFQ items to material format for routing
-        const materials = items.map(item => ({
+        const materials = normalizedItems.map(item => ({
           materialName: item.productName,
           category: item.category || 'General',
-          quantity: item.quantity || 1,
-          unit: 'MT'
+          quantity: item.quantity,
+          unit: item.unit
         }));
 
         const routingResult = await routeInquiryToSuppliers({

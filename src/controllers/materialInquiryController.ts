@@ -1,5 +1,7 @@
 import { Request, Response } from 'express';
 import MaterialInquiry from '../models/MaterialInquiry';
+import { isObjectIdOrHexString } from 'mongoose';
+import { normalizeStockUnit, validStockQuantity } from '../models/Inventory';
 import { AuthRequest } from '../middleware/auth';
 import Supplier from '../models/Supplier';
 import { notifyMaterialInquiryViaWhatsApp } from '../utils/whatsappService';
@@ -23,7 +25,7 @@ export const submitMaterialInquiry = async (req: Request, res: Response) => {
     } = req.body;
 
     // Validate required fields
-    if (!customerName || !email || !phone || !materials || materials.length === 0 || !deliveryLocation) {
+    if (!customerName || !email || !phone || !Array.isArray(materials) || materials.length === 0 || materials.length > 100 || !deliveryLocation) {
       return res.status(400).json({
         success: false,
         message: 'Missing required fields: customerName, email, phone, materials, deliveryLocation',
@@ -32,20 +34,20 @@ export const submitMaterialInquiry = async (req: Request, res: Response) => {
 
     // Process and validate materials - ADD DEFAULTS FOR OPTIONAL FIELDS
     const processedMaterials = materials.map((material: any) => ({
-      materialName: material.materialName?.trim() || '',
-      category: material.category?.trim() || 'General', // DEFAULT IF MISSING
-      grade: material.grade?.trim(),
-      specification: material.specification?.trim(),
-      quantity: Number(material.quantity) || 0,
-      unit: material.unit?.trim() || 'MT',
-      targetPrice: material.targetPrice ? Number(material.targetPrice) : undefined,
+      materialName: typeof material?.materialName === 'string' ? material.materialName.trim() : '',
+      category: typeof material?.category === 'string' ? material.category.trim() || 'General' : 'General',
+      grade: typeof material?.grade === 'string' ? material.grade.trim() : undefined,
+      specification: typeof material?.specification === 'string' ? material.specification.trim() : undefined,
+      quantity: typeof material?.quantity === 'number' || typeof material?.quantity === 'string' ? Number(material.quantity) : 0,
+      unit: normalizeStockUnit(material?.unit ?? 'MT'),
+      targetPrice: material?.targetPrice ? Number(material.targetPrice) : undefined,
     }));
 
     // Validate processed materials
-    if (processedMaterials.some(m => !m.materialName || m.quantity <= 0)) {
+    if (processedMaterials.some(m => !m.materialName || !m.unit || !validStockQuantity(m.quantity) || m.quantity <= 0)) {
       return res.status(400).json({
         success: false,
-        message: 'Each material must have a name and quantity greater than 0',
+        message: 'Each material must have a name, positive quantity, and supported unit.',
       });
     }
 
@@ -367,14 +369,13 @@ export const assignInquiry = async (req: AuthRequest, res: Response) => {
 export const addSupplierQuote = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
-    const { supplierId, supplierName, quotedPrice, validUntil, notes } = req.body;
+    const { supplierId, quotedPrice, validUntil, notes } = req.body;
 
-    if (!supplierId || !supplierName || !quotedPrice) {
-      return res.status(400).json({
-        success: false,
-        message: 'Missing required fields: supplierId, supplierName, quotedPrice',
-      });
+    if (!isObjectIdOrHexString(supplierId) || !validStockQuantity(quotedPrice) || quotedPrice <= 0) {
+      return res.status(400).json({ success: false, message: 'Select an approved supplier and enter a positive price.' });
     }
+    const supplier = await Supplier.findOne({ _id: supplierId, status: 'approved', isActive: true }).select('companyName');
+    if (!supplier) return res.status(404).json({ success: false, message: 'Approved supplier not found.' });
 
     const inquiry = await MaterialInquiry.findById(id);
 
@@ -385,6 +386,10 @@ export const addSupplierQuote = async (req: AuthRequest, res: Response) => {
       });
     }
 
+    if (['accepted', 'completed', 'cancelled', 'rejected'].includes(inquiry.status)) {
+      return res.status(409).json({ success: false, message: 'This inquiry is no longer accepting quotes.' });
+    }
+
     // Initialize supplierQuotes array if it doesn't exist
     if (!inquiry.supplierQuotes) {
       inquiry.supplierQuotes = [];
@@ -393,7 +398,7 @@ export const addSupplierQuote = async (req: AuthRequest, res: Response) => {
     // Add new quote
     inquiry.supplierQuotes.push({
       supplierId,
-      supplierName,
+      supplierName: supplier.companyName,
       quotedPrice,
       quotedDate: new Date(),
       validUntil: validUntil ? new Date(validUntil) : undefined,
@@ -446,6 +451,10 @@ export const updateQuoteStatus = async (req: AuthRequest, res: Response) => {
       });
     }
 
+    if (!['accepted', 'rejected'].includes(status)) return res.status(400).json({ success: false, message: 'Invalid quote status.' });
+    if (['completed', 'cancelled', 'rejected'].includes(inquiry.status) || quote.status !== 'pending') {
+      return res.status(409).json({ success: false, message: 'This quote is no longer pending.' });
+    }
     quote.status = status;
     const previousStatus = inquiry.status;
 

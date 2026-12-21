@@ -1,493 +1,314 @@
 import { Request, Response } from 'express';
-import Order from '../models/Order';
+import mongoose, { ClientSession, isObjectIdOrHexString, Types } from 'mongoose';
+import Order, { IOrder, OrderLine } from '../models/Order';
 import RFQ from '../models/RFQ';
 import MaterialInquiry from '../models/MaterialInquiry';
-import Inventory from '../models/Inventory';
+import Inventory, { IInventory, normalizeStockUnit, stockNumber, validStockQuantity } from '../models/Inventory';
+import Product from '../models/Product';
+import Supplier from '../models/Supplier';
 import { AuthRequest } from '../middleware/auth';
 import { notifyOrderCreated, notifyOrderStatusChanged } from '../utils/notifications';
+import { recordMovement, respondStockError, StockError } from './inventoryController';
 
-// Convert RFQ to Order
+const statuses = ['pending', 'confirmed', 'processing', 'shipped', 'delivered', 'cancelled'];
+const asId = (value: unknown) => isObjectIdOrHexString(value) ? String(value).toLowerCase() : null;
+const remaining = (line: OrderLine) => stockNumber(line.orderedQuantity - line.shippedQuantity - line.cancelledQuantity);
+const withoutOperations = (order: IOrder) => {
+  const { fulfillmentOperations, ...data } = order.toObject();
+  return data;
+};
+function publicOrder(order: IOrder) {
+  const data = withoutOperations(order);
+  return { ...data, ...(data.lines && { lines: data.lines.map(({ productName, sku, unit, orderedQuantity, shippedQuantity, cancelledQuantity }) =>
+    ({ productName, sku, unit, orderedQuantity, shippedQuantity, cancelledQuantity })) }) };
+}
+
+async function ensureSourceOpen(sourceId: Types.ObjectId, session: ClientSession) {
+  // Check legacy orders as well as tracked orders. Source state is saved in the same transaction.
+  if (await Order.exists({ rfqId: sourceId }).session(session)) throw new StockError(409, 'This request already has an order.');
+}
+
+interface SourceLine { id: string; unit: unknown; quantity: number }
+async function reserveLines(order: IOrder, source: SourceLine[], matches: Map<string, string>, actor: string, session: ClientSession) {
+  if (source.length === 0 || source.length > 100 || matches.size !== source.length || source.some(line => !matches.has(line.id))) {
+    throw new StockError(400, 'Select one exact stock item for every request line.', source.find(line => !matches.has(line.id))?.id);
+  }
+  if (!await Supplier.exists({ _id: order.supplierId, status: 'approved', isActive: true }).session(session)) {
+    throw new StockError(404, 'Approved supplier not found.');
+  }
+  const rows = new Map<string, { inventory: IInventory; name: string }>();
+  const lines: OrderLine[] = [];
+  for (const sourceLine of source) {
+    const inventoryId = matches.get(sourceLine.id)!;
+    const unit = normalizeStockUnit(sourceLine.unit);
+    if (!unit || !validStockQuantity(sourceLine.quantity) || sourceLine.quantity <= 0) {
+      throw new StockError(400, 'This request line does not have a supported quantity and stock unit.', sourceLine.id);
+    }
+    let selected = rows.get(inventoryId);
+    if (!selected) {
+      const inventory = await Inventory.findOne({ _id: inventoryId, supplierId: order.supplierId }).session(session);
+      if (!inventory || !inventory.reconciledAt || !['active', 'out_of_stock'].includes(inventory.status)) {
+        throw new StockError(409, 'Select a reconciled, active stock item for this supplier.', sourceLine.id);
+      }
+      const product = await Product.findOne({ _id: inventory.productId, supplierId: order.supplierId, status: 'active' }).session(session).select('name');
+      if (!product) throw new StockError(409, 'The selected product is no longer approved.', sourceLine.id);
+      selected = { inventory, name: product.name };
+      rows.set(inventoryId, selected);
+    }
+    const row = selected.inventory;
+    if (normalizeStockUnit(row.stock.unit) !== unit) throw new StockError(409, `Stock unit must match ${unit}.`, sourceLine.id);
+    const available = stockNumber(row.stock.currentQuantity - row.stock.reservedQuantity);
+    if (available < sourceLine.quantity) throw new StockError(409, `Only ${available} ${unit} available for ${selected.name}.`, sourceLine.id);
+    recordMovement(row, 'reservation', sourceLine.quantity, row.stock.currentQuantity, stockNumber(row.stock.reservedQuantity + sourceLine.quantity),
+      'Reserved for order', actor, String(order._id));
+    lines.push({ sourceLineId: sourceLine.id, inventoryId: row._id as Types.ObjectId, productId: row.productId,
+      productName: selected.name, sku: row.sku, unit, orderedQuantity: sourceLine.quantity, shippedQuantity: 0, cancelledQuantity: 0 });
+  }
+  const units = new Set(lines.map(line => line.unit));
+  order.lines = lines;
+  order.productName = lines.map(line => line.productName).join(', ');
+  if (units.size === 1) {
+    order.unit = lines[0].unit;
+    order.quantity = stockNumber(lines.reduce((sum, line) => sum + line.orderedQuantity, 0));
+  }
+  for (const { inventory } of rows.values()) await inventory.save({ session });
+}
+
 export const convertRFQToOrder = async (req: AuthRequest, res: Response) => {
   try {
-    const { rfqId, supplierId, quotedPrice } = req.body;
-
-    if (!rfqId || !supplierId || !quotedPrice) {
-      return res.status(400).json({
-        success: false,
-        message: 'Missing required fields: rfqId, supplierId, quotedPrice',
-      });
+    const rfqId = asId(req.body?.rfqId), supplierId = asId(req.body?.supplierId), inventoryId = asId(req.body?.inventoryId);
+    const quotedPrice = req.body?.quotedPrice;
+    if (!rfqId || !supplierId || !inventoryId || !validStockQuantity(quotedPrice) || quotedPrice <= 0) {
+      throw new StockError(400, 'Select a supplier and exact stock item and enter a valid quoted price.');
     }
-
-    // Get RFQ
-    const rfq = await RFQ.findById(rfqId);
-    if (!rfq) {
-      return res.status(404).json({
-        success: false,
-        message: 'RFQ not found',
-      });
-    }
-
-    if (rfq.status === 'completed') {
-      return res.status(400).json({
-        success: false,
-        message: 'RFQ already converted to order',
-      });
-    }
-
-    // Create Order
-    const order = new Order({
-      rfqId: rfq._id,
-      customerId: rfq.userId,
-      customerName: rfq.customerName,
-      customerEmail: rfq.email,
-      customerPhone: rfq.phone,
-      supplierId,
-      productName: rfq.productName,
-      quantity: rfq.quantity,
-      unit: rfq.unit,
-      totalAmount: quotedPrice,
-      currency: 'INR',
-      status: 'pending',
-      deliveryAddress: rfq.deliveryLocation,
-      expectedDeliveryDate: rfq.expectedDeliveryDate,
-      paymentStatus: 'pending',
+    const order = await mongoose.connection.transaction(async session => {
+      const rfq = await RFQ.findById(rfqId).session(session);
+      if (!rfq) throw new StockError(404, 'RFQ not found.');
+      if (rfq.status === 'completed' || rfq.status === 'rejected') throw new StockError(409, 'This RFQ cannot be converted.');
+      await ensureSourceOpen(rfq._id as Types.ObjectId, session);
+      const order = new Order({ rfqId, sourceId: rfqId, sourceType: 'rfq', customerId: rfq.userId, customerName: rfq.customerName,
+        customerEmail: rfq.email, customerPhone: rfq.phone, supplierId, totalAmount: quotedPrice,
+        deliveryAddress: rfq.deliveryLocation, expectedDeliveryDate: rfq.expectedDeliveryDate });
+      await reserveLines(order, [{ id: rfqId, unit: rfq.unit, quantity: rfq.quantity }], new Map([[rfqId, inventoryId]]), String(req.admin?._id), session);
+      await order.save({ session });
+      rfq.status = 'completed';
+      rfq.supplierResponse = { supplierId: new Types.ObjectId(supplierId), quotedPrice, quotedDate: new Date() };
+      await rfq.save({ session });
+      return order;
     });
-
-    await order.save();
-
-    // Update RFQ status
-    rfq.status = 'completed';
-    rfq.supplierResponse = {
-      supplierId,
-      quotedPrice,
-      quotedDate: new Date(),
-    };
-    await rfq.save();
-
-    // Reserve inventory (if product exists in inventory)
-    try {
-      const inventory = await Inventory.findOne({ supplierId });
-      
-      if (inventory) {
-        const previousQty = inventory.stock.currentQuantity;
-        
-        // Deduct from current quantity and add to reserved
-        inventory.stock.currentQuantity -= rfq.quantity;
-        inventory.stock.reservedQuantity += rfq.quantity;
-        
-        // Add movement record
-        inventory.movements.push({
-          type: 'sale',
-          quantity: rfq.quantity,
-          previousQuantity: previousQty,
-          newQuantity: inventory.stock.currentQuantity,
-          reason: 'Order created from RFQ',
-          referenceId: order._id.toString(),
-          timestamp: new Date(),
-        } as any);
-        
-        // Update analytics
-        if (inventory.analytics) {
-          inventory.analytics.totalSold += rfq.quantity;
-        }
-        
-        inventory.lastSaleDate = new Date();
-        
-        await inventory.save();
-        
-        console.log(`✅ Inventory updated: ${rfq.quantity} ${rfq.unit} reserved`);
-      } else {
-        console.log('⚠️  No inventory record found for this supplier');
-      }
-    } catch (inventoryError: any) {
-      console.log('⚠️  Inventory update failed:', inventoryError.message);
-      // Don't fail the order creation if inventory update fails
-    }
-
-    // Email order confirmation to buyer + assignment to supplier (non-blocking)
     notifyOrderCreated(order);
-
-    // TODO: Send WhatsApp notifications
-    // await sendOrderConfirmationToCustomer(order);
-    // await sendOrderNotificationToSupplier(order);
-
-    res.status(201).json({
-      success: true,
-      message: 'RFQ converted to order successfully',
-      data: order,
-    });
-  } catch (error: any) {
-    console.error('❌ Error converting RFQ to order:', error.message);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to convert RFQ to order: ' + error.message,
-    });
+    return res.status(201).json({ success: true, message: 'RFQ converted and stock reserved.', data: order });
+  } catch (error) {
+    return respondStockError(res, error, 'Failed to convert RFQ to order.');
   }
 };
 
-// Convert MaterialInquiry to Order
 export const convertMaterialInquiryToOrder = async (req: AuthRequest, res: Response) => {
   try {
-    const { inquiryId, acceptedQuoteId } = req.body;
-
-    if (!inquiryId || !acceptedQuoteId) {
-      return res.status(400).json({
-        success: false,
-        message: 'Missing required fields: inquiryId, acceptedQuoteId',
-      });
+    const inquiryId = asId(req.body?.inquiryId), quoteId = asId(req.body?.acceptedQuoteId);
+    const selections = req.body?.lines;
+    if (!inquiryId || !quoteId || !Array.isArray(selections) || !selections.length || selections.length > 100) {
+      throw new StockError(400, 'Select an accepted quote and an exact stock item for each material.');
     }
-
-    // Get MaterialInquiry
-    const inquiry = await MaterialInquiry.findById(inquiryId);
-    if (!inquiry) {
-      return res.status(404).json({
-        success: false,
-        message: 'Material inquiry not found',
-      });
+    const mappings = new Map<string, string>();
+    for (const entry of selections) {
+      const lineId = asId(entry?.sourceLineId), inventoryId = asId(entry?.inventoryId);
+      if (!lineId || !inventoryId || mappings.has(lineId)) throw new StockError(400, 'Each material must have exactly one stock selection.', lineId || undefined);
+      mappings.set(lineId, inventoryId);
     }
-
-    if (inquiry.status === 'completed') {
-      return res.status(400).json({
-        success: false,
-        message: 'Inquiry already converted to order',
-      });
-    }
-
-    // Find accepted quote
-    const acceptedQuote = inquiry.supplierQuotes?.find(
-      (q: any) => q._id.toString() === acceptedQuoteId
-    );
-
-    if (!acceptedQuote) {
-      return res.status(404).json({
-        success: false,
-        message: 'Quote not found',
-      });
-    }
-
-    // Create Order
-    const order = new Order({
-      rfqId: inquiry._id,
-      customerName: inquiry.customerName,
-      customerEmail: inquiry.email,
-      customerPhone: inquiry.phone,
-      supplierId: acceptedQuote.supplierId,
-      productName: inquiry.materials.map((m: any) => m.materialName).join(', '),
-      quantity: inquiry.materials.reduce((sum: number, m: any) => sum + m.quantity, 0),
-      unit: 'MT',
-      totalAmount: acceptedQuote.quotedPrice,
-      currency: 'INR',
-      status: 'pending',
-      deliveryAddress: inquiry.deliveryLocation + (inquiry.deliveryAddress ? `, ${inquiry.deliveryAddress}` : ''),
-      paymentStatus: 'pending',
+    const order = await mongoose.connection.transaction(async session => {
+      const inquiry = await MaterialInquiry.findById(inquiryId).session(session);
+      if (!inquiry) throw new StockError(404, 'Material inquiry not found.');
+      if (inquiry.status !== 'accepted') throw new StockError(409, 'Only an accepted inquiry can be converted.');
+      const quote = inquiry.supplierQuotes?.find(q => String((q as { _id?: Types.ObjectId })._id) === quoteId);
+      if (!quote) throw new StockError(404, 'Quote not found.');
+      if (quote.status !== 'accepted' || !validStockQuantity(quote.quotedPrice) || quote.quotedPrice <= 0) {
+        throw new StockError(409, 'This quote is not accepted or has an invalid price.');
+      }
+      await ensureSourceOpen(inquiry._id as Types.ObjectId, session);
+      const order = new Order({ rfqId: inquiryId, sourceId: inquiryId, sourceType: 'material-inquiry', customerName: inquiry.customerName,
+        customerEmail: inquiry.email, customerPhone: inquiry.phone, supplierId: quote.supplierId, totalAmount: quote.quotedPrice,
+        deliveryAddress: [inquiry.deliveryLocation, inquiry.deliveryAddress].filter(Boolean).join(', ') });
+      await reserveLines(order, inquiry.materials.map(line => ({ id: String((line as { _id?: Types.ObjectId })._id), unit: line.unit, quantity: line.quantity })),
+        mappings, String(req.admin?._id), session);
+      await order.save({ session });
+      inquiry.status = 'completed';
+      await inquiry.save({ session });
+      return order;
     });
-
-    await order.save();
-
-    // Update MaterialInquiry status
-    inquiry.status = 'completed';
-    
-    // Update quote statuses
-    if (inquiry.supplierQuotes) {
-      inquiry.supplierQuotes.forEach((q: any) => {
-        if (q._id.toString() === acceptedQuoteId) {
-          q.status = 'accepted';
-        } else if (q.status === 'pending') {
-          q.status = 'rejected';
-        }
-      });
-    }
-
-    await inquiry.save();
-
     notifyOrderCreated(order);
-
-    res.status(201).json({
-      success: true,
-      message: 'Material inquiry converted to order successfully',
-      data: order,
-    });
-  } catch (error: any) {
-    console.error('❌ Error converting material inquiry to order:', error.message);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to convert material inquiry to order: ' + error.message,
-    });
+    return res.status(201).json({ success: true, message: 'Material inquiry converted and stock reserved.', data: order });
+  } catch (error) {
+    return respondStockError(res, error, 'Failed to convert material inquiry to order.');
   }
 };
 
-// Get customer orders by email
-export const getCustomerOrders = async (req: Request, res: Response) => {
+export const fulfillOrder = async (req: AuthRequest, res: Response) => {
   try {
-    const { email } = req.query;
-
-    if (!email) {
-      return res.status(400).json({
-        success: false,
-        message: 'Email is required',
-      });
+    const orderId = asId(req.params.id);
+    const { operationId, action, lines, trackingNumber } = req.body || {};
+    const owner = req.supplier?._id;
+    if (req.supplier?.status !== 'approved') throw new StockError(403, 'An approved supplier account is required.');
+    if (!orderId || typeof operationId !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(operationId) || !['dispatch', 'cancel-remaining'].includes(action)) {
+      throw new StockError(400, 'Invalid fulfillment action or request ID.');
     }
-
-    const orders = await Order.find({ customerEmail: email })
-      .populate('supplierId', 'companyName phone email')
-      .sort({ createdAt: -1 });
-
-    res.json({
-      success: true,
-      count: orders.length,
-      data: orders,
+    const tracking = typeof trackingNumber === 'string' ? trackingNumber.trim() : '';
+    const requested = new Map<string, number>();
+    if (action === 'dispatch') {
+      if (!Array.isArray(lines) || !lines.length || lines.length > 100 || !tracking || tracking.length > 100) {
+        throw new StockError(400, 'Enter tracking and a dispatch quantity for at least one line.');
+      }
+      for (const entry of lines) {
+        const lineId = asId(entry?.lineId);
+        if (!lineId || requested.has(lineId) || !validStockQuantity(entry?.quantity) || entry.quantity <= 0) {
+          throw new StockError(400, 'Each dispatch line requires a positive quantity.', lineId || undefined);
+        }
+        requested.set(lineId, entry.quantity);
+      }
+    }
+    const signature = JSON.stringify([action, action === 'dispatch' ? tracking : '', Array.from(requested).sort(([a], [b]) => a.localeCompare(b))]);
+    const result = await mongoose.connection.transaction(async session => {
+      const order = await Order.findOne({ _id: orderId, supplierId: owner }).select('+fulfillmentOperations').session(session);
+      if (!order) throw new StockError(404, 'Order not found.');
+      if (!order.lines?.length) throw new StockError(409, 'Legacy orders are tracked without automatic stock adjustments.');
+      const prior = order.fulfillmentOperations?.find(op => op.operationId === operationId);
+      if (prior) {
+        if (prior.signature !== signature) throw new StockError(409, 'The request ID was already used for another action.');
+        return { order, changed: false, previousStatus: order.status };
+      }
+      const previousStatus = order.status;
+      const allowed = action === 'dispatch' ? ['confirmed', 'processing'] : ['pending', 'confirmed', 'processing'];
+      if (!allowed.includes(previousStatus)) throw new StockError(409, 'The order status does not allow this stock action.');
+      const byId = new Map(order.lines.map(line => [String(line._id), line]));
+      const quantities = action === 'dispatch' ? requested : new Map(order.lines.filter(line => remaining(line) > 0).map(line => [String(line._id), remaining(line)]));
+      if (!quantities.size) throw new StockError(409, 'There is no remaining stock to release.');
+      const rows = new Map<string, IInventory>();
+      for (const [lineId, quantity] of quantities) {
+        const line = byId.get(lineId);
+        if (!line || quantity > remaining(line)) throw new StockError(409, 'Requested quantity exceeds the unshipped balance.', lineId);
+        const key = String(line.inventoryId);
+        let inventory = rows.get(key);
+        if (!inventory) {
+          const found = await Inventory.findOne({ _id: line.inventoryId, productId: line.productId, supplierId: owner }).session(session);
+          if (!found) throw new StockError(409, 'Linked inventory is missing. Reconcile the ledger before fulfillment.', lineId);
+          inventory = found;
+          rows.set(key, inventory);
+        }
+        if (normalizeStockUnit(inventory.stock.unit) !== line.unit || inventory.stock.reservedQuantity < quantity ||
+            inventory.stock.currentQuantity < inventory.stock.reservedQuantity) {
+          throw new StockError(409, 'Linked stock must be reconciled before fulfillment.', lineId);
+        }
+        const dispatch = action === 'dispatch';
+        const onHand = dispatch ? stockNumber(inventory.stock.currentQuantity - quantity) : inventory.stock.currentQuantity;
+        recordMovement(inventory, dispatch ? 'dispatch' : 'release', quantity, onHand, stockNumber(inventory.stock.reservedQuantity - quantity),
+          dispatch ? 'Order dispatch' : 'Unshipped balance canceled', String(owner), orderId);
+        if (dispatch) {
+          line.shippedQuantity = stockNumber(line.shippedQuantity + quantity);
+          inventory.analytics!.totalSold = stockNumber(inventory.analytics!.totalSold + quantity);
+          inventory.lastSaleDate = new Date();
+        } else line.cancelledQuantity = stockNumber(line.cancelledQuantity + quantity);
+      }
+      for (const inventory of rows.values()) await inventory.save({ session });
+      const hasRemainder = order.lines.some(line => remaining(line) > 0);
+      const hasDispatch = order.lines.some(line => line.shippedQuantity > 0);
+      order.status = hasRemainder ? 'processing' : hasDispatch ? 'shipped' : 'cancelled';
+      if (action === 'dispatch') order.trackingNumber = tracking;
+      order.fulfillmentOperations ??= [];
+      order.fulfillmentOperations.push({ operationId, signature, type: action, trackingNumber: tracking || undefined,
+        quantities: Array.from(quantities, ([lineId, quantity]) => ({ lineId, quantity })), at: new Date() });
+      await order.save({ session });
+      return { order, changed: true, previousStatus };
     });
-  } catch (error: any) {
-    console.error('❌ Error fetching customer orders:', error.message);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to fetch orders',
-    });
+    if (result.changed) notifyOrderStatusChanged(result.order, result.previousStatus);
+    return res.json({ success: true, data: withoutOperations(result.order) });
+  } catch (error) {
+    return respondStockError(res, error, 'Failed to complete the stock action.');
   }
 };
 
-// Get order by ID (for tracking)
-export const getOrderById = async (req: Request, res: Response) => {
-  try {
-    const { id } = req.params;
-
-    const order = await Order.findById(id)
-      .populate('supplierId', 'companyName phone email')
-      .populate('rfqId');
-
-    if (!order) {
-      return res.status(404).json({
-        success: false,
-        message: 'Order not found',
-      });
-    }
-
-    // Build timeline
-    const timeline = [
-      {
-        status: 'Order Placed',
-        timestamp: order.createdAt,
-        description: 'Your order has been received',
-      },
-    ];
-
-    if (order.status === 'confirmed' || order.status === 'processing' || order.status === 'shipped' || order.status === 'delivered') {
-      timeline.push({
-        status: 'Confirmed',
-        timestamp: order.updatedAt,
-        description: 'Order confirmed by supplier',
-      });
-    }
-
-    if (order.status === 'processing' || order.status === 'shipped' || order.status === 'delivered') {
-      timeline.push({
-        status: 'Processing',
-        timestamp: order.updatedAt,
-        description: 'Order is being prepared',
-      });
-    }
-
-    if (order.status === 'shipped' || order.status === 'delivered') {
-      timeline.push({
-        status: 'Shipped',
-        timestamp: order.updatedAt,
-        description: `Tracking: ${order.trackingNumber || 'N/A'}`,
-      });
-    }
-
-    if (order.status === 'delivered') {
-      timeline.push({
-        status: 'Delivered',
-        timestamp: order.actualDeliveryDate || order.updatedAt,
-        description: 'Order delivered successfully',
-      });
-    }
-
-    res.json({
-      success: true,
-      data: {
-        order,
-        timeline,
-      },
-    });
-  } catch (error: any) {
-    console.error('❌ Error fetching order:', error.message);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to fetch order',
-    });
-  }
-};
-
-// Get supplier orders
-export const getSupplierOrders = async (req: Request, res: Response) => {
-  try {
-    const { supplierId } = req.params;
-
-    const orders = await Order.find({ supplierId })
-      .populate('rfqId')
-      .sort({ createdAt: -1 });
-
-    const stats = {
-      total: orders.length,
-      pending: orders.filter((o) => o.status === 'pending').length,
-      confirmed: orders.filter((o) => o.status === 'confirmed').length,
-      processing: orders.filter((o) => o.status === 'processing').length,
-      shipped: orders.filter((o) => o.status === 'shipped').length,
-      delivered: orders.filter((o) => o.status === 'delivered').length,
-    };
-
-    res.json({
-      success: true,
-      count: orders.length,
-      stats,
-      data: orders,
-    });
-  } catch (error: any) {
-    console.error('❌ Error fetching supplier orders:', error.message);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to fetch orders',
-    });
-  }
-};
-
-// Update order status (for suppliers)
 export const updateOrderStatus = async (req: AuthRequest, res: Response) => {
   try {
-    const { id } = req.params;
-    const { status, trackingNumber, notes } = req.body;
-
-    const order = await Order.findById(id);
-
-    if (!order) {
-      return res.status(404).json({
-        success: false,
-        message: 'Order not found',
-      });
-    }
-
-    // Update order
+    const id = asId(req.params.id);
+    const { status, trackingNumber, notes } = req.body || {};
+    if (req.supplier?.status !== 'approved') throw new StockError(403, 'An approved supplier account is required.');
+    if (!id || !statuses.includes(status) || (trackingNumber !== undefined && (typeof trackingNumber !== 'string' || trackingNumber.length > 100)) ||
+        (notes !== undefined && (typeof notes !== 'string' || notes.length > 500))) throw new StockError(400, 'Invalid order status or tracking data.');
+    const order = await Order.findOne({ _id: id, supplierId: req.supplier._id });
+    if (!order) throw new StockError(404, 'Order not found.');
     const previousStatus = order.status;
+    if (previousStatus === status) return res.json({ success: true, data: order });
+    if (order.lines?.length) {
+      const allowed: Record<string, string> = { pending: 'confirmed', confirmed: 'processing', shipped: 'delivered' };
+      if (allowed[previousStatus] !== status) throw new StockError(409, 'Use the dispatch or cancel action to change reserved stock.');
+    } else if (['delivered', 'cancelled'].includes(previousStatus)) {
+      throw new StockError(409, 'This order has already been closed.');
+    }
     order.status = status;
-    if (trackingNumber) order.trackingNumber = trackingNumber;
-    if (notes) order.adminNotes = notes;
-
+    if (!order.lines?.length && trackingNumber?.trim()) order.trackingNumber = trackingNumber.trim();
+    if (notes?.trim()) order.adminNotes = notes.trim();
     if (status === 'delivered') {
       order.actualDeliveryDate = new Date();
-      order.paymentStatus = 'paid'; // Assume COD paid on delivery
-      
-      // Unreserve inventory - move from reserved to sold
-      try {
-        const inventory = await Inventory.findOne({ supplierId: order.supplierId });
-        
-        if (inventory) {
-          // Reduce reserved quantity
-          inventory.stock.reservedQuantity -= order.quantity;
-          
-          // Add delivered movement
-          inventory.movements.push({
-            type: 'sale',
-            quantity: order.quantity,
-            previousQuantity: inventory.stock.currentQuantity,
-            newQuantity: inventory.stock.currentQuantity,
-            reason: 'Order delivered',
-            referenceId: order._id.toString(),
-            timestamp: new Date(),
-          } as any);
-          
-          await inventory.save();
-          console.log(`✅ Inventory unreserved: ${order.quantity} units delivered`);
-        }
-      } catch (inventoryError: any) {
-        console.log('⚠️  Inventory unreserve failed:', inventoryError.message);
-      }
+      if (!order.lines?.length && order.paymentStatus === 'pending') order.paymentStatus = 'paid';
     }
-
-    if (status === 'cancelled') {
-      // Return quantity to available stock
-      try {
-        const inventory = await Inventory.findOne({ supplierId: order.supplierId });
-        
-        if (inventory) {
-          // Return reserved quantity back to current
-          inventory.stock.currentQuantity += order.quantity;
-          inventory.stock.reservedQuantity -= order.quantity;
-          
-          // Add cancelled movement
-          inventory.movements.push({
-            type: 'return',
-            quantity: order.quantity,
-            previousQuantity: inventory.stock.currentQuantity - order.quantity,
-            newQuantity: inventory.stock.currentQuantity,
-            reason: 'Order cancelled',
-            referenceId: order._id.toString(),
-            timestamp: new Date(),
-          } as any);
-          
-          await inventory.save();
-          console.log(`✅ Inventory restored: ${order.quantity} units returned`);
-        }
-      } catch (inventoryError: any) {
-        console.log('⚠️  Inventory restore failed:', inventoryError.message);
-      }
-    }
-
     await order.save();
-
     notifyOrderStatusChanged(order, previousStatus);
-
-    // TODO: Send WhatsApp notification to customer
-    // await sendOrderStatusUpdate(order);
-
-    res.json({
-      success: true,
-      message: 'Order status updated successfully',
-      data: order,
-    });
-  } catch (error: any) {
-    console.error('❌ Error updating order status:', error.message);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to update order status',
-    });
+    return res.json({ success: true, message: 'Order status updated.', data: order });
+  } catch (error) {
+    return respondStockError(res, error, 'Failed to update order status.');
   }
 };
 
-// Get all orders (admin)
+export const getSupplierOrders = async (req: AuthRequest, res: Response) => {
+  try {
+    const owner = req.supplier?._id;
+    if (req.supplier?.status !== 'approved') throw new StockError(403, 'An approved supplier account is required.');
+    if (!owner || (req.params.supplierId && asId(req.params.supplierId) !== String(owner))) throw new StockError(404, 'Supplier not found.');
+    const orders = await Order.find({ supplierId: owner }).sort({ createdAt: -1 });
+    return res.json({ success: true, count: orders.length, stats: { total: orders.length,
+      ...Object.fromEntries(statuses.map(status => [status, orders.filter(order => order.status === status).length])) }, data: orders });
+  } catch (error) {
+    return respondStockError(res, error, 'Failed to fetch supplier orders.');
+  }
+};
+
+export const getCustomerOrders = async (req: Request, res: Response) => {
+  try {
+    const email = req.query.email;
+    if (typeof email !== 'string' || !email) throw new StockError(400, 'Email is required.');
+    const orders = await Order.find({ customerEmail: email }).populate('supplierId', 'companyName phone email').sort({ createdAt: -1 });
+    return res.json({ success: true, count: orders.length, data: orders.map(publicOrder) });
+  } catch (error) {
+    return respondStockError(res, error, 'Failed to fetch orders.');
+  }
+};
+
+export const getOrderById = async (req: Request, res: Response) => {
+  try {
+    if (!asId(req.params.id)) throw new StockError(404, 'Order not found.');
+    const order = await Order.findById(req.params.id).populate('supplierId', 'companyName phone email');
+    if (!order) throw new StockError(404, 'Order not found.');
+    const labels = [
+      ['Order Placed', 'Your order has been received'], ['Confirmed', 'Order confirmed by supplier'], ['Processing', 'Order is being prepared'],
+      ['Shipped', `Tracking: ${order.trackingNumber || 'N/A'}`], ['Delivered', 'Order delivered successfully'],
+    ];
+    const timeline = labels.slice(0, Math.max(0, statuses.indexOf(order.status === 'cancelled' ? 'pending' : order.status)) + 1)
+      .map(([status, description], idx) => ({ status, description,
+        timestamp: idx === 0 ? order.createdAt : idx === 4 ? order.actualDeliveryDate || order.updatedAt : order.updatedAt }));
+    return res.json({ success: true, data: { order: publicOrder(order), timeline } });
+  } catch (error) {
+    return respondStockError(res, error, 'Failed to fetch order.');
+  }
+};
+
 export const getAllOrders = async (req: Request, res: Response) => {
   try {
-    const { status, limit = 100 } = req.query;
-
-    let query: any = {};
-    if (status) query.status = status;
-
-    const orders = await Order.find(query)
-      .populate('supplierId', 'companyName phone email')
-      .sort({ createdAt: -1 })
-      .limit(parseInt(limit as string));
-
-    const stats = {
-      total: await Order.countDocuments(),
-      pending: await Order.countDocuments({ status: 'pending' }),
-      confirmed: await Order.countDocuments({ status: 'confirmed' }),
-      processing: await Order.countDocuments({ status: 'processing' }),
-      shipped: await Order.countDocuments({ status: 'shipped' }),
-      delivered: await Order.countDocuments({ status: 'delivered' }),
-      cancelled: await Order.countDocuments({ status: 'cancelled' }),
-    };
-
-    res.json({
-      success: true,
-      count: orders.length,
-      stats,
-      data: orders,
-    });
-  } catch (error: any) {
-    console.error('❌ Error fetching all orders:', error.message);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to fetch orders',
-    });
+    const status = req.query.status;
+    const limit = Math.max(1, Math.min(250, Number.parseInt(String(req.query.limit || '100'), 10) || 100));
+    const orders = await Order.find(typeof status === 'string' && statuses.includes(status) ? { status } : {})
+      .populate('supplierId', 'companyName email phone').sort({ createdAt: -1 }).limit(limit);
+    const counts = await Promise.all(statuses.map(async status => [status, await Order.countDocuments({ status })] as const));
+    return res.json({ success: true, count: orders.length, stats: { total: await Order.countDocuments(), ...Object.fromEntries(counts) }, data: orders });
+  } catch (error) {
+    return respondStockError(res, error, 'Failed to fetch orders.');
   }
 };

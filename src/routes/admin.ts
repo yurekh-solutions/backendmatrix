@@ -3,6 +3,8 @@ import {
   getPendingSuppliers,
   getAllSuppliers,
   getSupplierById,
+  getSupplierDocument,
+  replaceSupplierDocument,
   approveSupplier,
   rejectSupplier,
   getStatistics,
@@ -30,6 +32,7 @@ import { authenticateAdmin } from '../middleware/auth';
 import Lead from '../models/Lead';
 import { generateWhatsAppWebURL } from '../utils/whatsappService';
 import { notifyLeadQuoteApproved } from '../utils/notifications';
+import { uploadSupplierFiles } from '../config/multer';
 
 const RITZYARD_ADMIN_PHONE = process.env.RITZYARD_ADMIN_PHONE || '919136242706';
 
@@ -41,6 +44,13 @@ router.use(authenticateAdmin);
 router.get('/suppliers/pending', getPendingSuppliers);
 router.get('/suppliers', getAllSuppliers);
 router.get('/suppliers/:id', getSupplierById);
+router.get('/suppliers/:id/documents/:type', getSupplierDocument);
+router.put('/suppliers/:id/documents/:type', (req, res, next) => {
+  uploadSupplierFiles.single('document')(req, res, error => {
+    if (error) return res.status(400).json({ success: false, message: error.message });
+    next();
+  });
+}, replaceSupplierDocument);
 router.put('/suppliers/:id/approve', approveSupplier);
 router.put('/suppliers/:id/reject', rejectSupplier);
 router.get('/statistics', getStatistics);

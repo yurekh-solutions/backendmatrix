@@ -9,11 +9,15 @@ import bcrypt from 'bcryptjs';
 import cloudinary from '../config/cloudinary';
 import { generateWhatsAppWebURL } from '../utils/whatsappService';
 import { notifySupplierApplicationReceived } from '../utils/notifications';
+import { Types } from 'mongoose';
+import { discardSupplierDocument, persistSupplierDocument, SUPPLIER_DOCUMENT_TYPES } from '../config/multer';
 
 // RitzYard admin WhatsApp number for all notifications
 const RITZYARD_ADMIN_PHONE = process.env.RITZYARD_ADMIN_PHONE || '919136242706';
 
 export const submitOnboarding = async (req: Request, res: Response) => {
+  const storedDocumentIds: string[] = [];
+  let documentsCommitted = false;
   try {
     console.log('📥 Received onboarding submission');
     console.log('📋 Request headers:', req.headers);
@@ -103,14 +107,18 @@ export const submitOnboarding = async (req: Request, res: Response) => {
     // Process uploaded files
     const files = req.files as { [fieldname: string]: Express.Multer.File[] };
     const documents: any = {};
+    const supplierId = existingSupplier?._id || new Types.ObjectId();
     let logoUrl: string | undefined = undefined;
+    if (!files?.pan?.[0]) {
+      return res.status(400).json({ success: false, message: 'PAN document is required' });
+    }
     
     if (files) {
       // Handle logo upload to Cloudinary (optional)
       if (files.logo && files.logo[0]) {
         try {
           console.log('📸 Uploading logo to Cloudinary...');
-          const result = await cloudinary.uploader.upload(files.logo[0].path, {
+          const result = await cloudinary.uploader.upload(`data:${files.logo[0].mimetype};base64,${files.logo[0].buffer.toString('base64')}`, {
             folder: 'supplier-logos',
             transformation: [
               { width: 200, height: 200, crop: 'fill', gravity: 'center' },
@@ -124,43 +132,12 @@ export const submitOnboarding = async (req: Request, res: Response) => {
           // Logo upload is optional, continue even if it fails
         }
       }
-      // PAN is required
-      if (files.pan && files.pan[0]) {
-        documents.pan = {
-          fileUrl: `/uploads/${files.pan[0].filename}`,
-          fileName: files.pan[0].originalname,
-          uploadedAt: new Date()
-        };
-      } else {
-        return res.status(400).json({
-          success: false,
-          message: 'PAN document is required'
-        });
-      }
-      
-      // Optional documents - accept for all business types
-      if (files.gst && files.gst[0]) {
-        documents.gst = {
-          fileUrl: `/uploads/${files.gst[0].filename}`,
-          fileName: files.gst[0].originalname,
-          uploadedAt: new Date()
-        };
-      }
-      
-      if (files.aadhaar && files.aadhaar[0]) {
-        documents.aadhaar = {
-          fileUrl: `/uploads/${files.aadhaar[0].filename}`,
-          fileName: files.aadhaar[0].originalname,
-          uploadedAt: new Date()
-        };
-      }
-      
-      if (files.bankProof && files.bankProof[0]) {
-        documents.bankProof = {
-          fileUrl: `/uploads/${files.bankProof[0].filename}`,
-          fileName: files.bankProof[0].originalname,
-          uploadedAt: new Date()
-        };
+      // Persist every supported document before saving its protected retrieval URL.
+      for (const type of SUPPLIER_DOCUMENT_TYPES) {
+        if (files[type]?.[0]) {
+          documents[type] = await persistSupplierDocument(String(supplierId), type, files[type][0]);
+          storedDocumentIds.push(documents[type].storageId);
+        }
       }
     }
     
@@ -194,6 +171,7 @@ export const submitOnboarding = async (req: Request, res: Response) => {
       // Create new supplier
       console.log('✨ Creating new supplier application:', email);
       supplier = await Supplier.create({
+        _id: supplierId,
         companyName,
         email,
         phone,
@@ -210,6 +188,10 @@ export const submitOnboarding = async (req: Request, res: Response) => {
       });
     }
     
+    if (!supplier) throw new Error('Supplier application no longer exists');
+    documentsCommitted = true;
+    const previousIds = SUPPLIER_DOCUMENT_TYPES.map(type => existingSupplier?.documents[type]?.storageId).filter((id): id is string => !!id);
+    await Promise.allSettled(previousIds.map(discardSupplierDocument));
     console.log('✅ Supplier application submitted successfully:', supplier._id);
     if (supplier) notifySupplierApplicationReceived(supplier, !!existingSupplier);
     res.status(201).json({
@@ -218,8 +200,9 @@ export const submitOnboarding = async (req: Request, res: Response) => {
       data: supplier
     });
   } catch (error: any) {
+    if (!documentsCommitted) await Promise.allSettled(storedDocumentIds.map(discardSupplierDocument));
     console.error('❌ Onboarding error:', error);
-    res.status(500).json({
+    res.status(error.statusCode === 400 ? 400 : 500).json({
       success: false,
       message: error.message || 'Failed to submit application'
     });

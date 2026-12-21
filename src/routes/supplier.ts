@@ -1,12 +1,11 @@
 import express from 'express';
 import { submitOnboarding, checkApplicationStatus, getSupplierInquiries, updateSupplierProfile, getUnreadInquiryCount, respondToInquiry } from '../controllers/supplierController';
-import { upload } from '../config/multer';
+import { uploadSupplierFiles } from '../config/multer';
 import { uploadImages } from '../config/multer'; // For logo (Cloudinary)
 import { supplierAuth } from '../middleware/auth';
-import multer from 'multer';
 
 // Custom multer configuration to handle both image (logo) and document uploads
-const uploadMixed = multer({ dest: 'uploads/temp' }).fields([
+const uploadMixed = uploadSupplierFiles.fields([
   { name: 'logo', maxCount: 1 },
   { name: 'gst', maxCount: 1 },
   { name: 'cin', maxCount: 1 },
