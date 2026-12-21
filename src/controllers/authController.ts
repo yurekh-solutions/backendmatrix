@@ -17,7 +17,7 @@ import User from '../models/User';
 import bcrypt from 'bcryptjs';
 import { generateToken } from '../utils/jwt';
 import { isBrevoEmailConfigured, sendEmail } from '../config/email';
-import { escapeHtml, notificationEmailTemplate } from '../utils/emailTemplates';
+import { notificationEmailTemplate } from '../utils/emailTemplates';
 import crypto from 'crypto';
 import { uploadToCloudinary } from '../config/cloudinary';
 import { OAuth2Client } from 'google-auth-library';
@@ -387,6 +387,26 @@ const getRecoveryOrigin = (role: RecoveryRole) => {
   }
 };
 
+const sendPasswordChangedEmail = (role: RecoveryRole, email: string, name?: string) => {
+  const portal = recoveryPortals[role];
+  const loginUrl = new URL('/login', getRecoveryOrigin(role) || portal.origin);
+
+  return sendEmail(
+    email,
+    `Password Reset Successful - ${portal.name}`,
+    notificationEmailTemplate({
+      title: 'Password changed',
+      greeting: name?.trim() ? `Hello ${name.trim()},` : undefined,
+      intro: `Your ${portal.name} password has been changed. You can now sign in with your new password.`,
+      ctaText: 'Sign in',
+      ctaUrl: loginUrl.toString(),
+      noteLabel: 'Security notice',
+      note: 'If you did not change your password, contact support immediately.',
+    }),
+    { requireBrevo: true },
+  );
+};
+
 const updateRecoveryToken = async (role: RecoveryRole, id: string, hash: string, expiry?: Date) => {
   // When email fails, clear only the token issued by this request.
   const filter = expiry ? { _id: id } : { _id: id, passwordResetToken: hash };
@@ -448,6 +468,7 @@ const requestAccountPasswordReset = (role: RecoveryRole) => async (req: Request,
         intro: `We received a request to reset your ${recoveryPortals[role].name} password.`,
         ctaText: 'Reset password',
         ctaUrl: link.toString(),
+        noteLabel: 'Security notice',
         note: 'This link expires in one hour. If you did not request a reset, ignore this email.',
       }),
       { requireBrevo: true },
@@ -517,34 +538,7 @@ export const resetPassword = async (req: Request, res: Response) => {
     await supplier.save();
 
     // Send confirmation email
-    const confirmationHtml = `
-      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-        <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); padding: 20px; text-align: center; border-radius: 8px 8px 0 0;">
-          <h1 style="color: white; margin: 0;">RitzYard Supplier Portal</h1>
-        </div>
-        <div style="background: #f5f5f5; padding: 30px;">
-          <h2 style="color: #333;">Password Changed Successfully ✓</h2>
-          <p style="color: #666; line-height: 1.6;">Hello ${escapeHtml(supplier.contactPerson)},</p>
-          <p style="color: #666; line-height: 1.6;">Your password has been successfully reset. You can now log in with your new password.</p>
-          <div style="text-align: center; margin: 30px 0;">
-            <a href="${getRecoveryOrigin('supplier') || recoveryPortals.supplier.origin}/login" style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 12px 30px; text-decoration: none; border-radius: 6px; display: inline-block; font-weight: bold;">
-              Login to Dashboard
-            </a>
-          </div>
-          <p style="color: #999; font-size: 12px; margin-top: 20px;">If you didn't reset your password, please contact support immediately.</p>
-        </div>
-        <div style="background: #333; color: #fff; padding: 20px; text-align: center; border-radius: 0 0 8px 8px; font-size: 12px;">
-          <p style="margin: 0;">© 2025 RitzYard. All rights reserved.</p>
-        </div>
-      </div>
-    `;
-
-    await sendEmail(
-      email,
-      'Password Reset Successful - RitzYard Supplier Portal',
-      confirmationHtml,
-      { requireBrevo: true }
-    );
+    await sendPasswordChangedEmail('supplier', email, supplier.contactPerson);
 
     return res.status(200).json({
       success: true,
@@ -610,34 +604,7 @@ export const resetUserPassword = async (req: Request, res: Response) => {
     await user.save();
 
     // Send confirmation email
-    const confirmationHtml = `
-      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-        <div style="background: linear-gradient(135deg, #c15738 0%, #a8421f 100%); padding: 20px; text-align: center; border-radius: 8px 8px 0 0;">
-          <h1 style="color: white; margin: 0;">RitzYard</h1>
-        </div>
-        <div style="background: #f5f5f5; padding: 30px;">
-          <h2 style="color: #333;">Password Changed Successfully ✓</h2>
-          <p style="color: #666; line-height: 1.6;">Hello ${escapeHtml(user.name)},</p>
-          <p style="color: #666; line-height: 1.6;">Your RitzYard password has been successfully reset. You can now log in with your new password.</p>
-          <div style="text-align: center; margin: 30px 0;">
-            <a href="${getRecoveryOrigin('buyer') || recoveryPortals.buyer.origin}/login" style="background: linear-gradient(135deg, #c15738 0%, #a8421f 100%); color: white; padding: 12px 30px; text-decoration: none; border-radius: 6px; display: inline-block; font-weight: bold;">
-              Login to RitzYard
-            </a>
-          </div>
-          <p style="color: #999; font-size: 12px; margin-top: 20px;">If you didn't reset your password, please contact support immediately.</p>
-        </div>
-        <div style="background: #333; color: #fff; padding: 20px; text-align: center; border-radius: 0 0 8px 8px; font-size: 12px;">
-          <p style="margin: 0;">© 2025 RitzYard. All rights reserved.</p>
-        </div>
-      </div>
-    `;
-
-    await sendEmail(
-      email,
-      'Password Reset Successful - RitzYard',
-      confirmationHtml,
-      { requireBrevo: true }
-    );
+    await sendPasswordChangedEmail('buyer', email, user.name);
 
     return res.status(200).json({
       success: true,
