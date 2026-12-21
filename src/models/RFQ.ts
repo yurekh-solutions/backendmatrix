@@ -88,7 +88,7 @@ const RFQSchema = new Schema<IRFQ>(
     adminNotes: String,
     inquiryNumber: { type: String, unique: true, sparse: true },
   },
-  { timestamps: true }
+  { timestamps: true, optimisticConcurrency: true }
 );
 
 // Auto-generate inquiry number before saving

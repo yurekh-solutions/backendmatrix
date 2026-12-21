@@ -148,6 +148,7 @@ const MaterialInquirySchema = new Schema<IMaterialInquiry>(
   },
   { 
     timestamps: true,
+    optimisticConcurrency: true,
     toJSON: { virtuals: true },
     toObject: { virtuals: true }
   }
@@ -174,7 +175,6 @@ MaterialInquirySchema.pre('save', function (next) {
 // Indexes for better query performance
 MaterialInquirySchema.index({ status: 1, createdAt: -1 });
 MaterialInquirySchema.index({ email: 1 });
-MaterialInquirySchema.index({ inquiryNumber: 1 });
 MaterialInquirySchema.index({ priority: 1, status: 1 });
 
 export default mongoose.model<IMaterialInquiry>('MaterialInquiry', MaterialInquirySchema);

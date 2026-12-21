@@ -1,5 +1,26 @@
 import mongoose, { Document, Schema } from 'mongoose';
 
+const unitAliases: Record<string, string> = {
+  mt: 'MT', tonne: 'MT', tonnes: 'MT', 'metric ton': 'MT', 'metric tons': 'MT',
+  kg: 'kg', kilogram: 'kg', kilograms: 'kg', g: 'g',
+  unit: 'units', units: 'units', pc: 'pcs', pcs: 'pcs', piece: 'pcs', pieces: 'pcs',
+  bar: 'bars', bars: 'bars', bag: 'bags', bags: 'bags', box: 'boxes', boxes: 'boxes',
+  sheet: 'sheets', sheets: 'sheets', roll: 'rolls', rolls: 'rolls', bundle: 'bundles', bundles: 'bundles',
+  m: 'm', meter: 'm', meters: 'm', metre: 'm', metres: 'm', ft: 'ft', feet: 'ft',
+  sqft: 'sq ft', 'sq ft': 'sq ft', 'ft²': 'sq ft', sqm: 'sq m', 'sq m': 'sq m', 'm²': 'sq m',
+  m3: 'm³', 'm³': 'm³', l: 'L', liter: 'L', liters: 'L', litre: 'L', litres: 'L',
+};
+
+export function normalizeStockUnit(value: unknown): string | undefined {
+  const key = typeof value === 'string' ? value.trim().toLowerCase().replace(/\s+/g, ' ') : '';
+  return Object.prototype.hasOwnProperty.call(unitAliases, key) ? unitAliases[key] : undefined;
+}
+
+// Round each arithmetic operation consistently to avoid floating-point stock residue.
+export const stockNumber = (value: number) => Number(value.toFixed(6));
+export const validStockQuantity = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1e9 && stockNumber(value) === value;
+
 export interface IInventory extends Document {
   productId: mongoose.Types.ObjectId;
   supplierId: mongoose.Types.ObjectId;
@@ -36,10 +57,12 @@ export interface IInventory extends Document {
   
   // Stock Movements
   movements: Array<{
-    type: 'purchase' | 'sale' | 'return' | 'damaged' | 'adjustment' | 'transfer';
+    type: 'purchase' | 'sale' | 'return' | 'damaged' | 'adjustment' | 'transfer' | 'opening' | 'reservation' | 'dispatch' | 'release';
     quantity: number;
     previousQuantity: number;
     newQuantity: number;
+    previousReserved?: number;
+    newReserved?: number;
     reason?: string;
     referenceId?: string; // Order ID, Transfer ID, etc.
     timestamp: Date;
@@ -70,7 +93,8 @@ export interface IInventory extends Document {
   // Status
   status: 'active' | 'inactive' | 'discontinued' | 'out_of_stock';
   
-  // Last Stock Update
+  // Existing records require a warehouse-ledger confirmation before reservation.
+  reconciledAt?: Date;
   lastStockUpdate: Date;
   lastPurchaseDate?: Date;
   lastSaleDate?: Date;
@@ -130,12 +154,14 @@ const InventorySchema = new Schema<IInventory>({
   movements: [{
     type: {
       type: String,
-      enum: ['purchase', 'sale', 'return', 'damaged', 'adjustment', 'transfer'],
+      enum: ['purchase', 'sale', 'return', 'damaged', 'adjustment', 'transfer', 'opening', 'reservation', 'dispatch', 'release'],
       required: true
     },
     quantity: { type: Number, required: true },
     previousQuantity: { type: Number, required: true },
     newQuantity: { type: Number, required: true },
+    previousReserved: Number,
+    newReserved: Number,
     reason: String,
     referenceId: String,
     timestamp: { type: Date, default: Date.now },
@@ -165,6 +191,7 @@ const InventorySchema = new Schema<IInventory>({
     default: 'active',
     index: true
   },
+  reconciledAt: Date,
   lastStockUpdate: { type: Date, default: Date.now },
   lastPurchaseDate: Date,
   lastSaleDate: Date,
@@ -177,7 +204,8 @@ const InventorySchema = new Schema<IInventory>({
     turnoverRate: Number
   }
 }, {
-  timestamps: true
+  timestamps: true,
+  optimisticConcurrency: true
 });
 
 // Compound index for supplier + product
@@ -186,26 +214,26 @@ InventorySchema.index({ status: 1, supplierId: 1 });
 InventorySchema.index({ 'stock.availableQuantity': 1 });
 InventorySchema.index({ sku: 1 });
 
-// Pre-save middleware to calculate available quantity
-InventorySchema.pre('save', function(next) {
-  this.stock.availableQuantity = this.stock.currentQuantity - this.stock.reservedQuantity;
-  
-  // Update alert flags
-  if (this.stock.availableQuantity <= 0) {
-    this.alerts.outOfStockAlert = true;
-    this.status = 'out_of_stock';
-  } else if (this.stock.availableQuantity <= this.stock.minimumStockLevel) {
-    this.alerts.lowStockAlert = true;
-  } else {
-    this.alerts.lowStockAlert = false;
-    this.alerts.outOfStockAlert = false;
-    if (this.status === 'out_of_stock') {
-      this.status = 'active';
-    }
+export function refreshStock(inventory: IInventory) {
+  const { stock, alerts } = inventory;
+  stock.availableQuantity = stockNumber(stock.currentQuantity - stock.reservedQuantity);
+  alerts.outOfStockAlert = stock.availableQuantity <= 0;
+  alerts.lowStockAlert = stock.availableQuantity > 0 && stock.availableQuantity <= stock.reorderPoint;
+  if (inventory.status === 'active' || inventory.status === 'out_of_stock') {
+    inventory.status = alerts.outOfStockAlert ? 'out_of_stock' : 'active';
   }
-  
+}
+
+InventorySchema.pre('validate', function () {
+  if (!validStockQuantity(this.stock.currentQuantity) || !validStockQuantity(this.stock.reservedQuantity) ||
+      this.stock.currentQuantity < this.stock.reservedQuantity) {
+    this.invalidate('stock.currentQuantity', 'On-hand stock must cover all reserved stock');
+  }
+  refreshStock(this);
+});
+
+InventorySchema.pre('save', function () {
   this.lastStockUpdate = new Date();
-  next();
 });
 
 export default mongoose.model<IInventory>('Inventory', InventorySchema);

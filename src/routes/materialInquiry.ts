@@ -8,9 +8,9 @@ const router = express.Router();
 router.post('/', materialInquiryController.submitMaterialInquiry);
 router.get('/customer', materialInquiryController.getCustomerInquiries);
 router.get('/track', materialInquiryController.trackInquiry); // Buyer tracking by email+inquiryNumber
-router.get('/admin/all', materialInquiryController.getAllMaterialInquiries); // No auth for development
 
 // Admin routes (protected)
+router.get('/admin/all', adminAuth, materialInquiryController.getAllMaterialInquiries);
 router.get('/admin/statistics', adminAuth, materialInquiryController.getInquiryStatistics);
 router.get('/admin/:id', adminAuth, materialInquiryController.getMaterialInquiryById);
 router.patch('/admin/:id/status', adminAuth, materialInquiryController.updateInquiryStatus);

@@ -429,6 +429,11 @@ export const notifyProductRejected = (product: any, reason?: string) =>
 
 // ───────────────────────────── Orders ─────────────────────────────
 
+const orderQuantitySummary = (order: any): string => order.lines?.length
+  ? order.lines.map((line: { productName: string; orderedQuantity: number; unit: string }) =>
+      `${line.productName}: ${line.orderedQuantity} ${line.unit}`).join('; ')
+  : `${order.quantity ?? ''} ${order.unit || ''}`.trim();
+
 export const notifyOrderCreated = (order: any) =>
   run('order-created', async () => {
     const ref = orderRef(order);
@@ -445,7 +450,7 @@ export const notifyOrderCreated = (order: any) =>
         details: [
           ['Order', ref],
           ['Product', order.productName],
-          ['Quantity', `${order.quantity} ${order.unit || ''}`.trim()],
+          ['Quantity', orderQuantitySummary(order)],
           ['Amount', amount],
           ['Delivery address', order.deliveryAddress],
         ],
@@ -466,7 +471,7 @@ export const notifyOrderCreated = (order: any) =>
         details: [
           ['Order', ref],
           ['Product', order.productName],
-          ['Quantity', `${order.quantity} ${order.unit || ''}`.trim()],
+          ['Quantity', orderQuantitySummary(order)],
           ['Amount', amount],
           ['Delivery city', String(order.deliveryAddress || '').split(',')[0]],
         ],
@@ -502,7 +507,7 @@ export const notifyOrderStatusChanged = (order: any, previousStatus?: string) =>
         details: [
           ['Order', ref],
           ['Product', order.productName],
-          ['Quantity', `${order.quantity} ${order.unit || ''}`.trim()],
+          ['Quantity', orderQuantitySummary(order)],
           ['Status', statusLabel(order.status)],
           ['Tracking number', order.trackingNumber],
         ],
