@@ -16,7 +16,8 @@ import Supplier from '../models/Supplier';
 import User from '../models/User';
 import bcrypt from 'bcryptjs';
 import { generateToken } from '../utils/jwt';
-import { sendEmail } from '../config/email';
+import { isBrevoEmailConfigured, sendEmail } from '../config/email';
+import { escapeHtml, notificationEmailTemplate } from '../utils/emailTemplates';
 import crypto from 'crypto';
 import { uploadToCloudinary } from '../config/cloudinary';
 import { OAuth2Client } from 'google-auth-library';
@@ -365,120 +366,104 @@ export const createDefaultAdmin = async () => {
   }
 };
 
-// Request password reset
-export const requestPasswordReset = async (req: Request, res: Response) => {
+type RecoveryRole = 'supplier' | 'buyer';
+
+const recoveryPortals = {
+  supplier: { name: 'RitzYard Supplier Portal', origin: 'https://ritzyardseller.com', local: 'http://localhost:8080' },
+  buyer: { name: 'RitzYard', origin: 'https://ritzyard.com', local: 'http://localhost:5173' },
+};
+
+const getRecoveryOrigin = (role: RecoveryRole) => {
+  const production = process.env.NODE_ENV === 'production';
+  const portal = recoveryPortals[role];
+  const configured = role === 'supplier' ? process.env.SUPPLIER_PORTAL_URL : process.env.BUYER_PORTAL_URL;
   try {
-    const { email } = req.body;
-
-    if (!email) {
-      return res.status(400).json({
-        success: false,
-        message: 'Email is required'
-      });
-    }
-
-    const supplier = await Supplier.findOne({ email });
-
-    if (!supplier) {
-      // Don't reveal if email exists for security
-      return res.status(200).json({
-        success: true,
-        message: 'If an account exists with this email, a reset link has been sent'
-      });
-    }
-
-    // Generate reset token
-    const resetToken = crypto.randomBytes(32).toString('hex');
-    const resetTokenHash = crypto.createHash('sha256').update(resetToken).digest('hex');
-    const resetTokenExpiry = new Date(Date.now() + 1 * 60 * 60 * 1000); // 1 hour
-
-    // Save token to database
-    supplier.passwordResetToken = resetTokenHash;
-    supplier.passwordResetTokenExpiry = resetTokenExpiry;
-    await supplier.save();
-
-    // Create reset link
-    const resetLink = `${process.env.FRONTEND_URL}/reset-password?token=${resetToken}&email=${encodeURIComponent(email)}`;
-
-    // Send email
-    const emailHtml = `
-      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-        <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); padding: 20px; text-align: center; border-radius: 8px 8px 0 0;">
-          <h1 style="color: white; margin: 0;">RitzYard Supplier Portal</h1>
-        </div>
-        <div style="background: #f5f5f5; padding: 30px;">
-          <h2 style="color: #333;">Password Reset Request</h2>
-          <p style="color: #666; line-height: 1.6;">Hello ${supplier.contactPerson},</p>
-          <p style="color: #666; line-height: 1.6;">We received a request to reset your password. Click the button below to reset it.</p>
-          <div style="text-align: center; margin: 30px 0;">
-            <a href="${resetLink}" style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 12px 30px; text-decoration: none; border-radius: 6px; display: inline-block; font-weight: bold;">
-              Reset Password
-            </a>
-          </div>
-          <p style="color: #999; font-size: 12px;">Or copy this link: <br><code>${resetLink}</code></p>
-          <p style="color: #999; font-size: 12px; margin-top: 20px;">This link will expire in 1 hour.</p>
-          <p style="color: #999; font-size: 12px;">If you didn't request a password reset, please ignore this email.</p>
-        </div>
-        <div style="background: #333; color: #fff; padding: 20px; text-align: center; border-radius: 0 0 8px 8px; font-size: 12px;">
-          <p style="margin: 0;">© 2025 RitzYard. All rights reserved.</p>
-        </div>
-      </div>
-    `;
-
-    const emailSent = await sendEmail(
-      email,
-      'Password Reset Request - RitzYard Supplier Portal',
-      emailHtml
-    );
-
-    if (emailSent) {
-      const responsePayload: any = {
-        success: true,
-        message: 'If an account exists with this email, a reset link has been sent'
-      };
-      // Dev mode: return the reset link so the flow can be tested without real email
-      if (process.env.DEV_RETURN_RESET_LINK === 'true') {
-        responsePayload.devResetLink = resetLink;
-        console.log('🔧 DEV MODE: Reset link =', resetLink);
-      }
-      return res.status(200).json(responsePayload);
-    } else {
-      // Dev mode: even if SMTP failed, return the link so the flow can be tested
-      if (process.env.DEV_RETURN_RESET_LINK === 'true') {
-        console.log('🔧 DEV MODE: SMTP failed, but returning reset link anyway =', resetLink);
-        return res.status(200).json({
-          success: true,
-          message: 'If an account exists with this email, a reset link has been sent',
-          devResetLink: resetLink,
-          devNote: 'SMTP not configured; using dev mode to return the link directly.'
-        });
-      }
-      // Clear token if email fails
-      supplier.passwordResetToken = undefined;
-      supplier.passwordResetTokenExpiry = undefined;
-      await supplier.save();
-      
-      console.error('❌ SMTP Configuration Issue:');
-      console.error('Please configure SMTP settings in .env file:');
-      console.error('SMTP_HOST=smtp.gmail.com');
-      console.error('SMTP_PORT=587');
-      console.error('SMTP_USER=your-email@gmail.com');
-      console.error('SMTP_PASS=your-app-password');
-      console.error('Get app password from: https://myaccount.google.com/apppasswords');
-      
-      return res.status(500).json({
-        success: false,
-        message: 'Email service is not configured. Please contact administrator.',
-        devHint: 'Set SMTP_PASS in .env OR set DEV_RETURN_RESET_LINK=true to bypass email and return the link in the response.'
-      });
-    }
-  } catch (error: any) {
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
+    const url = new URL(configured?.trim() || (production ? portal.origin : portal.local));
+    const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    if (url.username || url.password || (production && loopback)) return undefined;
+    if (url.protocol === 'https:' || (!production && loopback && url.protocol === 'http:')) return url.origin;
+  } catch {
+    return undefined;
   }
 };
+
+const updateRecoveryToken = async (role: RecoveryRole, id: string, hash: string, expiry?: Date) => {
+  // When email fails, clear only the token issued by this request.
+  const filter = expiry ? { _id: id } : { _id: id, passwordResetToken: hash };
+  const update = expiry
+    ? { $set: { passwordResetToken: hash, passwordResetTokenExpiry: expiry } }
+    : { $unset: { passwordResetToken: 1, passwordResetTokenExpiry: 1 } };
+  if (role === 'supplier') return await Supplier.updateOne(filter, update);
+  return await User.updateOne(filter, update);
+};
+
+const findRecoveryAccount = async (role: RecoveryRole, email: string) => {
+  if (role === 'supplier') {
+    const supplier = await Supplier.findOne({ email }).select('email');
+    return supplier ? { id: String(supplier._id), email: supplier.email } : undefined;
+  }
+  const buyer = await User.findOne({ email }).select('email +password');
+  // Google-only buyers must sign in with Google.
+  return buyer?.password ? { id: String(buyer._id), email: buyer.email } : undefined;
+};
+
+const recoveryAcknowledgment = {
+  success: true,
+  message: 'If this email belongs to an eligible account, check your inbox for a password reset link.',
+};
+
+const requestAccountPasswordReset = (role: RecoveryRole) => async (req: Request, res: Response) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ success: false, message: 'Please enter a valid email address.' });
+  }
+
+  const origin = getRecoveryOrigin(role);
+  if (!origin || !isBrevoEmailConfigured()) {
+    console.warn('Password recovery is unavailable. Check the portal URL, BREVO_API_KEY, and EMAIL_FROM.');
+    return res.status(503).json({ success: false, message: 'Password reset email is temporarily unavailable.' });
+  }
+
+  try {
+    const account = await findRecoveryAccount(role, email);
+    if (!account) {
+      return res.status(200).json(recoveryAcknowledgment);
+    }
+
+    const token = crypto.randomBytes(32).toString('hex');
+    const hash = crypto.createHash('sha256').update(token).digest('hex');
+    const expiry = new Date(Date.now() + 60 * 60 * 1000);
+    const link = new URL('/reset-password', origin);
+    link.searchParams.set('token', token);
+    link.searchParams.set('email', account.email);
+
+    const { matchedCount } = await updateRecoveryToken(role, account.id, hash, expiry);
+    if (matchedCount === 0) return res.status(200).json(recoveryAcknowledgment);
+
+    const sent = await sendEmail(
+      account.email,
+      `Reset your password - ${recoveryPortals[role].name}`,
+      notificationEmailTemplate({
+        title: 'Reset your password',
+        intro: `We received a request to reset your ${recoveryPortals[role].name} password.`,
+        ctaText: 'Reset password',
+        ctaUrl: link.toString(),
+        note: 'This link expires in one hour. If you did not request a reset, ignore this email.',
+      }),
+      { requireBrevo: true },
+    );
+    if (!sent) await updateRecoveryToken(role, account.id, hash);
+
+    // Do not disclose which accounts exist, including when the provider rejects a send.
+    return res.status(200).json(recoveryAcknowledgment);
+  } catch {
+    console.error('Could not process a password recovery request.');
+    return res.status(503).json({ success: false, message: 'Password reset email is temporarily unavailable.' });
+  }
+};
+
+export const requestPasswordReset = requestAccountPasswordReset('supplier');
+export const requestUserPasswordReset = requestAccountPasswordReset('buyer');
 
 // Reset password with token
 export const resetPassword = async (req: Request, res: Response) => {
@@ -539,10 +524,10 @@ export const resetPassword = async (req: Request, res: Response) => {
         </div>
         <div style="background: #f5f5f5; padding: 30px;">
           <h2 style="color: #333;">Password Changed Successfully ✓</h2>
-          <p style="color: #666; line-height: 1.6;">Hello ${supplier.contactPerson},</p>
+          <p style="color: #666; line-height: 1.6;">Hello ${escapeHtml(supplier.contactPerson)},</p>
           <p style="color: #666; line-height: 1.6;">Your password has been successfully reset. You can now log in with your new password.</p>
           <div style="text-align: center; margin: 30px 0;">
-            <a href="${process.env.FRONTEND_URL}/login" style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 12px 30px; text-decoration: none; border-radius: 6px; display: inline-block; font-weight: bold;">
+            <a href="${getRecoveryOrigin('supplier') || recoveryPortals.supplier.origin}/login" style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 12px 30px; text-decoration: none; border-radius: 6px; display: inline-block; font-weight: bold;">
               Login to Dashboard
             </a>
           </div>
@@ -557,149 +542,14 @@ export const resetPassword = async (req: Request, res: Response) => {
     await sendEmail(
       email,
       'Password Reset Successful - RitzYard Supplier Portal',
-      confirmationHtml
+      confirmationHtml,
+      { requireBrevo: true }
     );
 
     return res.status(200).json({
       success: true,
       message: 'Password reset successfully. You can now log in.'
     });
-  } catch (error: any) {
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
-  }
-};
-
-// User (Buyer) Password Reset
-export const requestUserPasswordReset = async (req: Request, res: Response) => {
-  try {
-    const { email } = req.body;
-
-    if (!email) {
-      return res.status(400).json({
-        success: false,
-        message: 'Email is required'
-      });
-    }
-
-    const user = await User.findOne({ email });
-
-    if (!user) {
-      // Don't reveal if email exists for security
-      return res.status(200).json({
-        success: true,
-        message: 'If an account exists with this email, a reset link has been sent'
-      });
-    }
-
-    // Block Google-only accounts from setting a local password via reset
-    if (!user.password) {
-      return res.status(200).json({
-        success: true,
-        message: 'If an account exists with this email, a reset link has been sent',
-        devNote: 'This account uses Google sign-in and has no local password to reset. Please log in with Google.'
-      });
-    }
-
-    // Generate reset token
-    const resetToken = crypto.randomBytes(32).toString('hex');
-    const resetTokenHash = crypto.createHash('sha256').update(resetToken).digest('hex');
-    const resetTokenExpiry = new Date(Date.now() + 1 * 60 * 60 * 1000); // 1 hour
-
-    // Save token to database (need to select the hidden fields to update them)
-    await User.updateOne(
-      { _id: user._id },
-      {
-        $set: {
-          passwordResetToken: resetTokenHash,
-          passwordResetTokenExpiry: resetTokenExpiry,
-        },
-      }
-    );
-
-    // Create reset link — the buyer reset page lives at /reset-password
-    const resetLink = `${process.env.FRONTEND_URL}/reset-password?token=${resetToken}&email=${encodeURIComponent(email)}`;
-
-    // Send email
-    const emailHtml = `
-      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-        <div style="background: linear-gradient(135deg, #c15738 0%, #a8421f 100%); padding: 20px; text-align: center; border-radius: 8px 8px 0 0;">
-          <h1 style="color: white; margin: 0;">RitzYard</h1>
-        </div>
-        <div style="background: #f5f5f5; padding: 30px;">
-          <h2 style="color: #333;">Password Reset Request</h2>
-          <p style="color: #666; line-height: 1.6;">Hello ${user.name},</p>
-          <p style="color: #666; line-height: 1.6;">We received a request to reset your RitzYard password. Click the button below to choose a new one.</p>
-          <div style="text-align: center; margin: 30px 0;">
-            <a href="${resetLink}" style="background: linear-gradient(135deg, #c15738 0%, #a8421f 100%); color: white; padding: 12px 30px; text-decoration: none; border-radius: 6px; display: inline-block; font-weight: bold;">
-              Reset Password
-            </a>
-          </div>
-          <p style="color: #999; font-size: 12px;">Or copy this link: <br><code>${resetLink}</code></p>
-          <p style="color: #999; font-size: 12px; margin-top: 20px;">This link will expire in 1 hour.</p>
-          <p style="color: #999; font-size: 12px;">If you didn't request a password reset, please ignore this email.</p>
-        </div>
-        <div style="background: #333; color: #fff; padding: 20px; text-align: center; border-radius: 0 0 8px 8px; font-size: 12px;">
-          <p style="margin: 0;">© 2025 RitzYard. All rights reserved.</p>
-        </div>
-      </div>
-    `;
-
-    const emailSent = await sendEmail(
-      email,
-      'Password Reset Request - RitzYard',
-      emailHtml
-    );
-
-    if (emailSent) {
-      const responsePayload: any = {
-        success: true,
-        message: 'If an account exists with this email, a reset link has been sent'
-      };
-      // Dev mode: return the reset link so the flow can be tested without real email
-      if (process.env.DEV_RETURN_RESET_LINK === 'true') {
-        responsePayload.devResetLink = resetLink;
-        console.log('🔧 DEV MODE (user): Reset link =', resetLink);
-      }
-      return res.status(200).json(responsePayload);
-    } else {
-      // Dev mode: even if SMTP failed, return the link so the flow can be tested
-      if (process.env.DEV_RETURN_RESET_LINK === 'true') {
-        console.log('🔧 DEV MODE (user): SMTP failed, but returning reset link anyway =', resetLink);
-        return res.status(200).json({
-          success: true,
-          message: 'If an account exists with this email, a reset link has been sent',
-          devResetLink: resetLink,
-          devNote: 'SMTP not configured; using dev mode to return the link directly.'
-        });
-      }
-      // Clear token if email fails
-      await User.updateOne(
-        { _id: user._id },
-        {
-          $unset: {
-            passwordResetToken: 1,
-            passwordResetTokenExpiry: 1,
-          },
-        }
-      );
-
-      console.error('❌ SMTP Configuration Issue:');
-      console.error('Please configure SMTP settings in .env file:');
-      console.error('SMTP_HOST=smtp.gmail.com');
-      console.error('SMTP_PORT=587');
-      console.error('SMTP_USER=your-email@gmail.com');
-      console.error('SMTP_PASS=your-app-password');
-      console.error('Get app password from: https://myaccount.google.com/apppasswords');
-
-      return res.status(500).json({
-        success: false,
-        message: 'Email service is not configured. Please contact administrator.',
-        devHint: 'Set SMTP_PASS in .env OR set DEV_RETURN_RESET_LINK=true to bypass email and return the link in the response.'
-      });
-    }
   } catch (error: any) {
     res.status(500).json({
       success: false,
@@ -767,10 +617,10 @@ export const resetUserPassword = async (req: Request, res: Response) => {
         </div>
         <div style="background: #f5f5f5; padding: 30px;">
           <h2 style="color: #333;">Password Changed Successfully ✓</h2>
-          <p style="color: #666; line-height: 1.6;">Hello ${user.name},</p>
+          <p style="color: #666; line-height: 1.6;">Hello ${escapeHtml(user.name)},</p>
           <p style="color: #666; line-height: 1.6;">Your RitzYard password has been successfully reset. You can now log in with your new password.</p>
           <div style="text-align: center; margin: 30px 0;">
-            <a href="${process.env.FRONTEND_URL}/login" style="background: linear-gradient(135deg, #c15738 0%, #a8421f 100%); color: white; padding: 12px 30px; text-decoration: none; border-radius: 6px; display: inline-block; font-weight: bold;">
+            <a href="${getRecoveryOrigin('buyer') || recoveryPortals.buyer.origin}/login" style="background: linear-gradient(135deg, #c15738 0%, #a8421f 100%); color: white; padding: 12px 30px; text-decoration: none; border-radius: 6px; display: inline-block; font-weight: bold;">
               Login to RitzYard
             </a>
           </div>
@@ -785,7 +635,8 @@ export const resetUserPassword = async (req: Request, res: Response) => {
     await sendEmail(
       email,
       'Password Reset Successful - RitzYard',
-      confirmationHtml
+      confirmationHtml,
+      { requireBrevo: true }
     );
 
     return res.status(200).json({

@@ -1,7 +1,9 @@
 import axios from 'axios';
+import https from 'https';
 import nodemailer from 'nodemailer';
 
 const BREVO_API_URL = 'https://api.brevo.com/v3/smtp/email';
+const brevoAgent = new https.Agent({ rejectUnauthorized: true });
 
 // EMAIL_FROM accepts either "noreply@ritzyard.com" or "RitzYard <noreply@ritzyard.com>"
 const getSender = () => {
@@ -13,6 +15,9 @@ const getSender = () => {
 
 const isValidEmail = (value?: string) => !!value && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
 
+export const isBrevoEmailConfigured = () =>
+  Boolean(process.env.BREVO_API_KEY?.trim() && process.env.EMAIL_FROM?.trim() && isValidEmail(getSender().email));
+
 /**
  * Send a transactional email.
  *
@@ -22,7 +27,13 @@ const isValidEmail = (value?: string) => !!value && /^[^\s@]+@[^\s@]+\.[^\s@]+$/
  *
  * Never throws; returns true when the provider accepted the message.
  */
-export const sendEmail = async (to: string, subject: string, html: string) => {
+export const sendEmail = async (
+  to: string,
+  subject: string,
+  html: string,
+  { requireBrevo = false }: { requireBrevo?: boolean } = {},
+) => {
+  if (requireBrevo && !isBrevoEmailConfigured()) return false;
   if (!isValidEmail(to)) {
     console.warn(`⚠️  Email skipped - invalid recipient: "${to}"`);
     return false;
@@ -31,8 +42,9 @@ export const sendEmail = async (to: string, subject: string, html: string) => {
   const sender = getSender();
   const recipient = to.trim();
 
+  const brevoApiKey = process.env.BREVO_API_KEY?.trim();
   try {
-    if (process.env.BREVO_API_KEY) {
+    if (brevoApiKey) {
       if (!sender.email) {
         console.error('❌ Email not sent: set EMAIL_FROM to a sender verified in Brevo');
         return false;
@@ -49,15 +61,21 @@ export const sendEmail = async (to: string, subject: string, html: string) => {
         },
         {
           headers: {
-            'api-key': process.env.BREVO_API_KEY,
+            'api-key': brevoApiKey,
             'content-type': 'application/json',
             accept: 'application/json',
           },
+          httpsAgent: brevoAgent,
+          maxRedirects: 0,
           timeout: 15000,
         }
       );
 
-      console.log(`✅ Email sent via Brevo to ${recipient} (${subject}) - id ${data?.messageId || 'n/a'}`);
+      if (requireBrevo) {
+        console.log('Brevo accepted a password recovery email');
+      } else {
+        console.log(`✅ Email sent via Brevo to ${recipient} (${subject}) - id ${data?.messageId || 'n/a'}`);
+      }
       return true;
     }
 
@@ -86,6 +104,12 @@ export const sendEmail = async (to: string, subject: string, html: string) => {
     console.log(`✅ Email sent via SMTP to ${recipient} (${subject}) - id ${info.messageId}`);
     return true;
   } catch (error: any) {
+    if (requireBrevo) {
+      const status = error?.response?.status;
+      console.error('Brevo rejected a password recovery email or could not be reached.',
+        typeof status === 'number' ? `HTTP ${status}` : 'No HTTP response');
+      return false;
+    }
     const detail = error?.response?.data ? JSON.stringify(error.response.data) : error.message;
     console.error(`❌ Email sending failed to ${recipient} (${subject}):`, detail);
     return false;
