@@ -1,0 +1,31 @@
+name: Keep Render Backend Awake (tertiary)
+
+# Third independent schedule; deliberately unaligned with the other two so a
+# single throttled queue cannot produce a 15+ minute idle gap.
+on:
+  schedule:
+    - cron: '8,21,36,50 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: keep-alive-tertiary
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping backend health endpoint
+        run: |
+          echo "Pinging backend at $(date -u)"
+          for attempt in 1 2; do
+            response=$(curl -sS --max-time 100 https://backendmatrix-ritzyard.onrender.com/api/health) || true
+            if printf '%s\n' "$response" | jq -e '.success == true and .ready != false' >/dev/null 2>&1; then
+              echo "Backend is warm (attempt $attempt)"
+              exit 0
+            fi
+            echo "Attempt $attempt did not report ready; waiting before retry"
+            sleep 25
+          done
+          echo "Backend did not report ready after 2 attempts"
+          exit 1

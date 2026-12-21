@@ -1,0 +1,31 @@
+name: Keep Render Backend Awake (secondary)
+
+# Independent schedule from keep-alive.yml so a throttled GitHub run cannot
+# leave the free Render instance idle long enough to sleep.
+on:
+  schedule:
+    - cron: '3,17,31,45,59 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: keep-alive-secondary
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping backend health endpoint
+        run: |
+          echo "Pinging backend at $(date -u)"
+          for attempt in 1 2; do
+            response=$(curl -sS --max-time 100 https://backendmatrix-ritzyard.onrender.com/api/health) || true
+            if printf '%s\n' "$response" | jq -e '.success == true and .ready != false' >/dev/null 2>&1; then
+              echo "Backend is warm (attempt $attempt)"
+              exit 0
+            fi
+            echo "Attempt $attempt did not report ready; waiting before retry"
+            sleep 25
+          done
+          echo "Backend did not report ready after 2 attempts"
+          exit 1

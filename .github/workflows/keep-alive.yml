@@ -1,11 +1,18 @@
 name: Keep Render Backend Awake
 
-# Render free tier puts a service to sleep after 15 minutes without traffic.
-# Pinging /api/health every 5 minutes keeps the backend warm.
+# Render free tier sleeps after 15 minutes without traffic and needs 30-60s to
+# boot, during which its edge answers without CORS headers. Scheduled workflows
+# on the free plan are regularly delayed, so this runs alongside
+# keep-alive-secondary.yml and keep-alive-tertiary.yml; three independent
+# schedules make a >15 minute idle gap very unlikely.
 on:
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
+
+concurrency:
+  group: keep-alive-primary
+  cancel-in-progress: false
 
 jobs:
   ping:
@@ -14,5 +21,14 @@ jobs:
       - name: Ping backend health endpoint
         run: |
           echo "Pinging backend at $(date -u)"
-          response=$(curl --fail-with-body -sS --max-time 90 https://backendmatrix-ritzyard.onrender.com/api/health)
-          printf '%s\n' "$response" | jq -e '.success == true and .ready != false'
+          for attempt in 1 2 3; do
+            response=$(curl -sS --max-time 100 https://backendmatrix-ritzyard.onrender.com/api/health) || true
+            if printf '%s\n' "$response" | jq -e '.success == true and .ready != false' >/dev/null 2>&1; then
+              echo "Backend is warm (attempt $attempt)"
+              exit 0
+            fi
+            echo "Attempt $attempt did not report ready; waiting before retry"
+            sleep 20
+          done
+          echo "Backend did not report ready after 3 attempts"
+          exit 1
