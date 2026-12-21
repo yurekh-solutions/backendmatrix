@@ -3,6 +3,7 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import path from 'path';
 import http from 'http';
+import mongoose from 'mongoose';
 
 // Load environment variables FIRST before any other imports
 const dotenvResult = dotenv.config({ path: path.join(__dirname, '../.env') });
@@ -41,6 +42,7 @@ import buyerRoutes from './routes/buyer';
 
 const app: Application = express();
 const PORT = process.env.PORT || 5000;
+const databaseReady = () => mongoose.connection.readyState === 1;
 
 // Middleware
 // CORS configuration with proper origin whitelist
@@ -94,6 +96,15 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'X-API-Key'],
   exposedHeaders: ['Content-Disposition', 'Content-Type']
 }));
+// Refuse these writes before parsing the request or running upload middleware.
+app.post(['/api/rfqs', '/api/supplier/submit'], (_req, res, next) => {
+  if (databaseReady()) return next();
+  res.set('Retry-After', '2').status(503).json({
+    success: false,
+    code: 'API_NOT_READY',
+    message: 'The API is temporarily unavailable. The submission was not received. Please try again shortly.',
+  });
+});
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
@@ -166,10 +177,11 @@ app.use('/api/buyer', buyerRoutes);
 // Serve static HTML forms for GDPR compliance
 app.use('/privacy', express.static(path.join(__dirname, 'public')));
 
-// Health check
-app.get('/api/health', (req: Request, res: Response) => {
-  res.json({
+// Keep the liveness contract and report database readiness separately.
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.set('Cache-Control', 'no-store').json({
     success: true,
+    ready: databaseReady(),
     message: 'Supplier Onboarding API is running',
     timestamp: new Date().toISOString(),
     environment: process.env.NODE_ENV || 'development',

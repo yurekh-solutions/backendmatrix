@@ -14,5 +14,5 @@ jobs:
       - name: Ping backend health endpoint
         run: |
           echo "Pinging backend at $(date -u)"
-          curl -sS --max-time 90 -w "\nHTTP %{http_code}\n" \
-            https://backendmatrix-ritzyard.onrender.com/api/health || true
+          response=$(curl --fail-with-body -sS --max-time 90 https://backendmatrix-ritzyard.onrender.com/api/health)
+          printf '%s\n' "$response" | jq -e '.success == true and .ready != false'
