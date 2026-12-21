@@ -24,31 +24,43 @@ export interface ISupplier extends Document {
       fileUrl: string;
       fileName: string;
       uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
     };
     cin?: {
       fileUrl: string;
       fileName: string;
       uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
     };
     pan: {
       fileUrl: string;
       fileName: string;
       uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
     };
     bankProof?: {
       fileUrl: string;
       fileName: string;
       uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
     };
     businessLicense?: {
       fileUrl: string;
       fileName: string;
       uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
     };
     aadhaar?: {
       fileUrl: string;
       fileName: string;
       uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
     };
   };
   
@@ -125,32 +137,44 @@ const supplierSchema = new Schema<ISupplier>({
     gst: {
       fileUrl: String,
       fileName: String,
-      uploadedAt: Date
+      uploadedAt: Date,
+      storageId: String,
+      contentType: String
     },
     cin: {
       fileUrl: String,
       fileName: String,
-      uploadedAt: Date
+      uploadedAt: Date,
+      storageId: String,
+      contentType: String
     },
     pan: {
       fileUrl: { type: String, required: true },
       fileName: { type: String, required: true },
-      uploadedAt: { type: Date, default: Date.now }
+      uploadedAt: { type: Date, default: Date.now },
+      storageId: String,
+      contentType: String
     },
     bankProof: {
       fileUrl: String,
       fileName: String,
-      uploadedAt: Date
+      uploadedAt: Date,
+      storageId: String,
+      contentType: String
     },
     businessLicense: {
       fileUrl: String,
       fileName: String,
-      uploadedAt: Date
+      uploadedAt: Date,
+      storageId: String,
+      contentType: String
     },
     aadhaar: {
       fileUrl: String,
       fileName: String,
-      uploadedAt: Date
+      uploadedAt: Date,
+      storageId: String,
+      contentType: String
     }
   },
   businessDescription: {

@@ -4,6 +4,11 @@ import Product from '../models/Product';
 import { sendEmail } from '../config/email';
 import { approvalEmailTemplate, rejectionEmailTemplate } from '../utils/emailTemplates';
 import { notifyProductApproved, notifyProductRejected } from '../utils/notifications';
+import { Types } from 'mongoose';
+import {
+  discardSupplierDocument, isSupplierDocumentType, persistSupplierDocument, readLegacySupplierDocument,
+  supplierDocumentBucket, supplierDocumentMime
+} from '../config/multer';
 
 const SUPPLIER_PORTAL_URL = (process.env.SUPPLIER_PORTAL_URL || 'https://ritzyardseller.com').replace(/\/$/, '');
 
@@ -94,6 +99,96 @@ export const getSupplierById = async (req: AuthRequest, res: Response) => {
     res.json({ success: true, data: supplier });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+export const getSupplierDocument = async (req: AuthRequest, res: Response) => {
+  const { id, type } = req.params;
+  if (!Types.ObjectId.isValid(id) || !isSupplierDocumentType(type)) {
+    return res.status(400).json({ success: false, message: 'Invalid supplier or document type' });
+  }
+  try {
+    const supplier = await Supplier.findById(id);
+    if (!supplier) return res.status(404).json({ success: false, message: 'Supplier not found' });
+    let document = supplier.documents[type];
+    if (!document?.fileUrl) {
+      return res.status(404).json({ success: false, code: 'DOCUMENT_MISSING', message: 'No document uploaded. Upload the original file to restore it.' });
+    }
+    let buffer: Buffer | null = null;
+    if (document.storageId) {
+      if (Types.ObjectId.isValid(document.storageId)) {
+        const bucket = supplierDocumentBucket();
+        const storageId = new Types.ObjectId(document.storageId);
+        const stored = await bucket.find({
+          _id: storageId, 'metadata.supplierId': id, 'metadata.type': type
+        }).next();
+        if (stored && stored.length <= 5 * 1024 * 1024) {
+          const chunks: Buffer[] = [];
+          for await (const chunk of bucket.openDownloadStream(storageId)) chunks.push(Buffer.from(chunk));
+          buffer = Buffer.concat(chunks);
+        }
+      }
+    } else {
+      buffer = await readLegacySupplierDocument(document.fileUrl);
+      if (buffer) {
+        const migrated = await persistSupplierDocument(id, type, { buffer, originalname: document.fileName });
+        try {
+          const result = await Supplier.updateOne(
+            { _id: id, [`documents.${type}.fileUrl`]: document.fileUrl, [`documents.${type}.storageId`]: { $exists: false } },
+            { $set: { [`documents.${type}`]: migrated } }
+          );
+          if (!result.modifiedCount) await discardSupplierDocument(migrated.storageId);
+        } catch (error) {
+          await discardSupplierDocument(migrated.storageId).catch(() => undefined);
+          throw error;
+        }
+        document = migrated;
+      }
+    }
+    if (!buffer) {
+      return res.status(404).json({ success: false, code: 'DOCUMENT_MISSING', message: 'This older file is no longer available. Upload the original document to restore it.' });
+    }
+    const contentType = supplierDocumentMime(document.fileName);
+    const disposition = req.query.download === '1' || contentType === 'application/octet-stream' ? 'attachment' : 'inline';
+    const filename = encodeURIComponent(document.fileName).replace(/['()*]/g, c => `%${c.charCodeAt(0).toString(16)}`);
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Disposition', `${disposition}; filename="document"; filename*=UTF-8''${filename}`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.send(buffer);
+  } catch (error) {
+    console.error('Supplier document retrieval failed:', error);
+    return res.status(500).json({ success: false, message: 'Unable to load the document. Please try again.' });
+  }
+};
+
+export const replaceSupplierDocument = async (req: AuthRequest, res: Response) => {
+  const { id, type } = req.params;
+  if (!Types.ObjectId.isValid(id) || !isSupplierDocumentType(type)) {
+    return res.status(400).json({ success: false, message: 'Invalid supplier or document type' });
+  }
+  if (!req.file) return res.status(400).json({ success: false, message: 'A document file is required' });
+  let uncommittedId: string | undefined;
+  try {
+    const supplier = await Supplier.findById(id);
+    if (!supplier) return res.status(404).json({ success: false, message: 'Supplier not found' });
+    const oldId = supplier.documents[type]?.storageId;
+    const document = await persistSupplierDocument(id, type, req.file);
+    uncommittedId = document.storageId;
+    const result = await Supplier.updateOne({ _id: id }, { $set: { [`documents.${type}`]: document, lastModified: new Date() } });
+    if (!result.matchedCount) {
+      await discardSupplierDocument(document.storageId);
+      return res.status(404).json({ success: false, message: 'Supplier not found' });
+    }
+    uncommittedId = undefined;
+    if (oldId) await discardSupplierDocument(oldId).catch(() => undefined);
+    return res.json({ success: true, data: document, message: 'Document saved successfully' });
+  } catch (error: any) {
+    if (uncommittedId) await discardSupplierDocument(uncommittedId).catch(() => undefined);
+    console.error('Supplier document replacement failed:', error);
+    return res.status(error.statusCode === 400 ? 400 : 500).json({
+      success: false, message: error.statusCode === 400 ? error.message : 'Unable to save the document. Please try again.'
+    });
   }
 };
 
