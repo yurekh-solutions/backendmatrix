@@ -15,13 +15,13 @@ export function respondStockError(res: Response, error: unknown, fallback: strin
   }
   const dbError = error as { name?: string; code?: number; message?: string };
   if (dbError.name === 'VersionError' || dbError.code === 11000) {
-    return res.status(409).json({ success: false, message: 'The record changed. Refresh and try again.' });
+    return res.status(409).json({ success: false, message: 'This was changed by someone else. Refresh the page and try again.' });
   }
   if (dbError.name === 'ValidationError' || dbError.name === 'CastError') {
-    return res.status(400).json({ success: false, message: 'Invalid stock or order data.' });
+    return res.status(400).json({ success: false, message: 'Please check the numbers you entered.' });
   }
   if (dbError.code === 20 || dbError.code === 263 || dbError.name === 'MongoServerSelectionError') {
-    return res.status(503).json({ success: false, message: 'Stock transactions are unavailable. No change was confirmed; retry after refreshing.' });
+    return res.status(503).json({ success: false, message: 'Stock is briefly unavailable. Nothing was saved. Please try again after some time.' });
   }
   console.error(fallback, dbError.name, dbError.code);
   return res.status(500).json({ success: false, message: fallback });
@@ -37,7 +37,7 @@ export function recordMovement(row: IInventory, type: IInventory['movements'][nu
 }
 
 function supplierId(req: AuthRequest): Types.ObjectId {
-  if (req.supplier?.status !== 'approved') throw new StockError(403, 'An approved supplier account is required.');
+  if (req.supplier?.status !== 'approved') throw new StockError(403, 'Your seller account needs approval first.');
   return req.supplier._id;
 }
 
@@ -56,20 +56,20 @@ async function openStock(ownerId: Types.ObjectId, body: any) {
   const sellingPrice = pricing?.sellingPrice ?? 0;
   if (!isObjectIdOrHexString(productId) || !unit || !validStockQuantity(quantity) || !validStockQuantity(reorderPoint) ||
       !validStockQuantity(costPrice) || !validStockQuantity(sellingPrice) || (sku !== undefined && (typeof sku !== 'string' || sku.length > 100))) {
-    throw new StockError(400, 'Select a product and unit, and enter valid non-negative stock and reorder quantities.');
+    throw new StockError(400, 'Choose a product and how you count it, then enter the quantity you have.');
   }
   if (stock.reservedQuantity !== undefined && stock.reservedQuantity !== 0) {
-    throw new StockError(400, 'Opening stock cannot set reservations.');
+    throw new StockError(400, 'You cannot keep stock aside while adding it for the first time.');
   }
   const product = await Product.findOne({ _id: productId, supplierId: ownerId, status: 'active' }).select('_id');
-  if (!product) throw new StockError(404, 'Approved product not found.');
+  if (!product) throw new StockError(404, 'Choose one of your approved products.');
   if (await Inventory.exists({ productId, supplierId: ownerId })) {
-    throw new StockError(409, 'Opening stock already exists. Use a count adjustment.');
+    throw new StockError(409, 'You already added this product. Use "Update stock" to change the number.');
   }
   const row = new Inventory({ productId, supplierId: ownerId, sku: sku?.trim() || undefined, barcode, location,
     stock: { currentQuantity: 0, reservedQuantity: 0, availableQuantity: 0, unit, reorderPoint },
     pricing: { costPrice, sellingPrice }, reconciledAt: new Date() });
-  recordMovement(row, 'opening', quantity, quantity, 0, 'Opening physical count', String(ownerId));
+  recordMovement(row, 'opening', quantity, quantity, 0, 'First stock count', String(ownerId));
   return row.save();
 }
 
@@ -78,7 +78,7 @@ export const upsertInventory = async (req: AuthRequest, res: Response) => {
     const row = await openStock(supplierId(req), req.body);
     return res.status(201).json({ success: true, data: snapshot(row) });
   } catch (error) {
-    return respondStockError(res, error, 'Failed to record opening stock.');
+    return respondStockError(res, error, 'Could not save your stock. Please try again.');
   }
 };
 
@@ -89,17 +89,17 @@ export const getSupplierInventory = async (req: AuthRequest, res: Response) => {
       (req.query.lowStock !== 'true' || row.alerts.lowStockAlert) && (req.query.outOfStock !== 'true' || row.alerts.outOfStockAlert));
     return res.json({ success: true, data });
   } catch (error) {
-    return respondStockError(res, error, 'Failed to fetch inventory.');
+    return respondStockError(res, error, 'Could not load your stock.');
   }
 };
 
 export const getInventoryById = async (req: AuthRequest, res: Response) => {
   try {
     const row = await Inventory.findOne({ _id: req.params.id, supplierId: supplierId(req) }).populate('productId', 'name category description image');
-    if (!row) throw new StockError(404, 'Inventory not found.');
+    if (!row) throw new StockError(404, 'We could not find this stock. Please refresh the page.');
     return res.json({ success: true, data: snapshot(row) });
   } catch (error) {
-    return respondStockError(res, error, 'Failed to fetch inventory.');
+    return respondStockError(res, error, 'Could not load your stock.');
   }
 };
 
@@ -110,20 +110,20 @@ export const updateStock = async (req: AuthRequest, res: Response) => {
     if (!validStockQuantity(quantity) || !['adjustment', 'purchase', 'sale', 'return', 'damaged'].includes(type) ||
         (type !== 'adjustment' && quantity === 0) || typeof reason !== 'string' || !reason.trim() || reason.length > 500 ||
         !Number.isSafeInteger(revision) || revision < 0 || (referenceId !== undefined && (typeof referenceId !== 'string' || referenceId.length > 120))) {
-      throw new StockError(400, 'Enter a valid stock quantity, reason, and current revision.');
+      throw new StockError(400, 'Enter the correct quantity and tell us why it changed.');
     }
     const row = await Inventory.findOne({ _id: req.params.id, supplierId: ownerId });
-    if (!row) throw new StockError(404, 'Inventory not found.');
-    if ((row.get('__v') ?? 0) !== revision) throw new StockError(409, 'Stock changed. Refresh and recount before saving.');
+    if (!row) throw new StockError(404, 'We could not find this stock. Please refresh the page.');
+    if ((row.get('__v') ?? 0) !== revision) throw new StockError(409, 'This stock changed just now. Refresh the page and enter the correct number.');
     const storedUnit = normalizeStockUnit(row.stock.unit);
     if (!storedUnit || (unit !== undefined && normalizeStockUnit(unit) !== storedUnit)) {
-      throw new StockError(400, 'The count must use the recorded stock unit.');
+      throw new StockError(400, 'Please use the same unit you saved first.');
     }
-    if (confirmLedger === true && type !== 'adjustment') throw new StockError(400, 'Confirm the ledger with a physical count.');
+    if (confirmLedger === true && type !== 'adjustment') throw new StockError(400, 'Please tick the box that you have counted the stock yourself.');
     const current = row.stock.currentQuantity;
     const newQuantity = type === 'adjustment' ? quantity : stockNumber(current + (type === 'sale' || type === 'damaged' ? -quantity : quantity));
     if (!validStockQuantity(newQuantity) || newQuantity < row.stock.reservedQuantity) {
-      throw new StockError(409, 'On-hand stock cannot be lower than reserved stock or exceed the supported limit.');
+      throw new StockError(409, 'You cannot enter less than what is already kept for orders.');
     }
     if (type === 'purchase') { row.analytics!.totalPurchased += quantity; row.lastPurchaseDate = new Date(); }
     if (type === 'return') row.analytics!.totalReturned += quantity;
@@ -132,11 +132,11 @@ export const updateStock = async (req: AuthRequest, res: Response) => {
     const confirmed = confirmLedger === true && !row.reconciledAt;
     if (confirmed) row.reconciledAt = new Date();
     recordMovement(row, type, stockNumber(newQuantity - current), newQuantity, row.stock.reservedQuantity,
-      `${reason.trim()}${confirmed ? ' (warehouse ledger confirmed)' : ''}`, String(ownerId), referenceId);
+      `${reason.trim()}${confirmed ? ' (counted by me)' : ''}`, String(ownerId), referenceId);
     await row.save();
     return res.json({ success: true, data: snapshot(row) });
   } catch (error) {
-    return respondStockError(res, error, 'Failed to update stock.');
+    return respondStockError(res, error, 'Could not update your stock. Please try again.');
   }
 };
 
@@ -148,7 +148,7 @@ export const getLowStockAlerts = async (req: AuthRequest, res: Response) => {
     const outOfStock = data.filter(row => row.alerts.outOfStockAlert);
     return res.json({ success: true, data: { lowStock, outOfStock, totalAlerts: lowStock.length + outOfStock.length } });
   } catch (error) {
-    return respondStockError(res, error, 'Failed to fetch stock alerts.');
+    return respondStockError(res, error, 'Could not load your stock alerts.');
   }
 };
 
@@ -174,7 +174,7 @@ export const getInventoryAnalytics = async (req: AuthRequest, res: Response) => 
         revenue: (row.analytics?.totalSold ?? 0) * row.pricing.sellingPrice })).sort((a, b) => b.revenue - a.revenue).slice(0, 10)
     } });
   } catch (error) {
-    return respondStockError(res, error, 'Failed to fetch inventory analytics.');
+    return respondStockError(res, error, 'Could not load your stock summary.');
   }
 };
 
@@ -182,7 +182,7 @@ export const bulkImportInventory = async (req: AuthRequest, res: Response) => {
   try {
     const owner = supplierId(req);
     const { items } = req.body;
-    if (!Array.isArray(items) || items.length === 0 || items.length > 100) throw new StockError(400, 'Send between 1 and 100 opening-count rows.');
+    if (!Array.isArray(items) || items.length === 0 || items.length > 100) throw new StockError(400, 'Please send between 1 and 100 rows.');
     const results = { success: 0, failed: 0, errors: [] as Array<{ productId?: string; error: string }> };
     for (const item of items) {
       try {
@@ -192,12 +192,12 @@ export const bulkImportInventory = async (req: AuthRequest, res: Response) => {
         results.success++;
       } catch (error) {
         results.failed++;
-        results.errors.push({ productId: item?.productId, error: error instanceof StockError ? error.message : 'Opening count not saved.' });
+        results.errors.push({ productId: item?.productId, error: error instanceof StockError ? error.message : 'Stock not saved.' });
       }
     }
     return res.json({ success: true, data: results });
   } catch (error) {
-    return respondStockError(res, error, 'Failed to import opening stock.');
+    return respondStockError(res, error, 'Could not save the imported stock.');
   }
 };
 
@@ -206,7 +206,7 @@ export const getOrderableSuppliers = async (_req: AuthRequest, res: Response) =>
     const rows = await Supplier.find({ status: 'approved', isActive: true }).select('companyName').sort({ companyName: 1 });
     return res.json({ success: true, data: rows });
   } catch (error) {
-    return respondStockError(res, error, 'Failed to fetch approved suppliers.');
+    return respondStockError(res, error, 'Could not load the supplier list.');
   }
 };
 
@@ -214,7 +214,7 @@ export const getOrderableInventory = async (req: AuthRequest, res: Response) => 
   try {
     const supplier = req.params.supplierId;
     if (!isObjectIdOrHexString(supplier) || !await Supplier.exists({ _id: supplier, status: 'approved', isActive: true })) {
-      throw new StockError(404, 'Approved supplier not found.');
+      throw new StockError(404, 'This supplier is not approved yet.');
     }
     const rows = await Inventory.find({ supplierId: supplier, reconciledAt: { $type: 'date' }, status: { $in: ['active', 'out_of_stock'] } })
       .select('productId sku stock').populate({ path: 'productId', select: 'name', match: { supplierId: supplier, status: 'active' } });
@@ -223,6 +223,6 @@ export const getOrderableInventory = async (req: AuthRequest, res: Response) => 
       available: stockNumber(row.stock.currentQuantity - row.stock.reservedQuantity),
     })) });
   } catch (error) {
-    return respondStockError(res, error, 'Failed to fetch available supplier SKUs.');
+    return respondStockError(res, error, 'Could not load the stock list for this supplier.');
   }
 };
