@@ -6,6 +6,7 @@ import { AuthRequest } from '../middleware/auth';
 import Supplier from '../models/Supplier';
 import { notifyMaterialInquiryViaWhatsApp } from '../utils/whatsappService';
 import { routeInquiryToSuppliers } from '../services/inquiryRoutingService';
+import { resolveProductLinks } from '../services/leadMatching';
 import { notifyInquirySubmitted, notifyInquiryStatusChanged, notifyInquiryQuoteAdded } from '../utils/notifications';
 
 // Public: Submit a new material inquiry (bulk order)
@@ -41,6 +42,7 @@ export const submitMaterialInquiry = async (req: Request, res: Response) => {
       quantity: typeof material?.quantity === 'number' || typeof material?.quantity === 'string' ? Number(material.quantity) : 0,
       unit: normalizeStockUnit(material?.unit ?? 'MT'),
       targetPrice: material?.targetPrice ? Number(material.targetPrice) : undefined,
+      productId: material?.productId ? String(material.productId).trim() : undefined,
     }));
 
     // Validate processed materials
@@ -51,13 +53,26 @@ export const submitMaterialInquiry = async (req: Request, res: Response) => {
       });
     }
 
+    // Remember which supplier lists each requested item, so the inquiry can be
+    // shown to them without depending on category wording alone.
+    const productLinks = await resolveProductLinks(
+      processedMaterials.map(m => ({ productId: m.productId, productName: m.materialName }))
+    );
+    const linkedSupplierIds = new Set<string>();
+    const linkedMaterials = processedMaterials.map(m => {
+      const link = productLinks.find({ productId: m.productId, productName: m.materialName });
+      if (link) linkedSupplierIds.add(link.supplierId);
+      return { ...m, productId: link?.productId || m.productId, supplierId: link?.supplierId };
+    });
+
     // Create new material inquiry with cleaned data
     const inquiry = new MaterialInquiry({
       customerName: customerName.trim(),
       companyName: companyName?.trim(),
       email: email.toLowerCase().trim(),
       phone: phone.trim(),
-      materials: processedMaterials,
+      materials: linkedMaterials,
+      linkedSupplierIds: [...linkedSupplierIds],
       deliveryLocation: deliveryLocation.trim(),
       deliveryAddress: deliveryAddress?.trim(),
       totalEstimatedValue: totalEstimatedValue ? Number(totalEstimatedValue) : undefined,
@@ -136,6 +151,7 @@ export const submitMaterialInquiry = async (req: Request, res: Response) => {
           materials: processedMaterials,
           deliveryLocation,
           totalEstimatedValue: totalEstimatedValue ? Number(totalEstimatedValue) : undefined,
+          directSupplierIds: [...linkedSupplierIds],
         });
         console.log('✅ Inquiry routing complete:', routingResult);
       } catch (routingError: any) {

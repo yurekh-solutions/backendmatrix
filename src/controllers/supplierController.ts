@@ -11,6 +11,14 @@ import { generateWhatsAppWebURL } from '../utils/whatsappService';
 import { notifySupplierApplicationReceived } from '../utils/notifications';
 import { Types } from 'mongoose';
 import { discardSupplierDocument, persistSupplierDocument, SUPPLIER_DOCUMENT_TYPES } from '../config/multer';
+import {
+  isLinkedToSupplier,
+  loadSupplierMatchContext,
+  matchMaterialInquiry,
+  matchRfq,
+  materialInquiryCandidates,
+  rfqCandidates,
+} from '../services/leadMatching';
 
 // RitzYard admin WhatsApp number for all notifications
 const RITZYARD_ADMIN_PHONE = process.env.RITZYARD_ADMIN_PHONE || '919136242706';
@@ -264,9 +272,9 @@ export const getSupplierInquiries = async (req: any, res: Response) => {
 
     console.log('🚀 Fetching inquiries for supplier:', supplierId);
 
-    // Get supplier's approved categories
-    const supplier = await Supplier.findById(supplierId).select('productsOffered status');
-    const supplierCategories: string[] = (supplier?.productsOffered || []).map((p: string) => p.toLowerCase());
+    // What this supplier sells: their approved products plus the categories
+    // they typed at signup. Same rule the leads page uses.
+    const matchContext = await loadSupplierMatchContext(supplierId);
 
     // 1. Lead-based inquiries (directly assigned)
     const leads = await Lead.find({ supplierId })
@@ -304,15 +312,24 @@ export const getSupplierInquiries = async (req: any, res: Response) => {
     let materialInquiries: any[] = [];
     let rfqInquiries: any[] = [];
 
-    if (supplier?.status === 'approved' && supplierCategories.length > 0) {
-      // Build regex patterns to match categories loosely
-      const categoryPatterns = supplierCategories.map((c: string) => new RegExp(c.replace(/[-/]/g, '.'), 'i'));
+    if (matchContext) {
+      const supplierKey = supplierId.toString();
+      // Inquiries already saved as a direct lead must not be listed twice.
+      const alreadySeen = new Set(
+        leads.map((lead: any) => String(lead.inquiryRef || '')).filter(Boolean)
+      );
 
-      const miDocs = await MaterialInquiry.find({
-        'materials.category': { $in: categoryPatterns }
-      }).sort({ createdAt: -1 }).limit(100);
+      const [miDocs, rfqDocs] = await Promise.all([
+        materialInquiryCandidates(supplierKey),
+        rfqCandidates(supplierKey),
+      ]);
 
-      materialInquiries = miDocs.map((mi: any) => {
+      const matchedMis = miDocs.filter((mi: any) =>
+        !alreadySeen.has(String(mi.inquiryNumber || '')) &&
+        (isLinkedToSupplier(mi, supplierKey) || matchMaterialInquiry(matchContext, mi).matched)
+      );
+
+      materialInquiries = matchedMis.map((mi: any) => {
         const firstMat = mi.materials[0] || {};
         const allMats = mi.materials.map((m: any) => `${m.materialName} (${m.quantity} ${m.unit})`).join(', ');
         return {
@@ -338,12 +355,13 @@ export const getSupplierInquiries = async (req: any, res: Response) => {
         };
       });
 
-      // 3. RFQ matching supplier categories
-      const rfqDocs = await RFQ.find({
-        productCategory: { $in: categoryPatterns }
-      }).sort({ createdAt: -1 }).limit(100);
+      // 3. RFQ matching what this supplier sells
+      const matchedRfqs = rfqDocs.filter((rfq: any) =>
+        !alreadySeen.has(String(rfq.inquiryNumber || '')) &&
+        (isLinkedToSupplier(rfq, supplierKey) || matchRfq(matchContext, rfq).matched)
+      );
 
-      rfqInquiries = rfqDocs.map((rfq: any) => ({
+      rfqInquiries = matchedRfqs.map((rfq: any) => ({
         _id: `rfq_${rfq._id}`,
         sourceType: 'rfq',
         chatThreadId: rfq.inquiryNumber,

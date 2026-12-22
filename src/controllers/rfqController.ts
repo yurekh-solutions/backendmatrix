@@ -4,6 +4,7 @@ import { normalizeStockUnit, validStockQuantity } from '../models/Inventory';
 import { AuthRequest } from '../middleware/auth';
 import { notifyRFQViaWhatsApp, sendRFQToWhatsApp } from '../utils/whatsappService';
 import { routeInquiryToSuppliers } from '../services/inquiryRoutingService';
+import { resolveProductLinks, isLinkedToSupplier, loadSupplierMatchContext, matchRfq, rfqCandidates } from '../services/leadMatching';
 import { notifyRFQSubmitted, notifyRFQApproved, notifyRFQRejected, notifyRFQSupplierQuoted } from '../utils/notifications';
 
 // Customer: Submit RFQ
@@ -24,13 +25,20 @@ export const submitRFQ = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, message: 'Every RFQ line needs a positive quantity and a supported unit.' });
     }
 
+    // Keep the link between a buyer request and the supplier whose product
+    // page it came from, instead of re-guessing the supplier from text later.
+    const productLinks = await resolveProductLinks(normalizedItems);
+
     // Helper: save a single RFQ item with duplicate-key retry
     const saveRFQItem = async (item: any, retries = 5): Promise<any> => {
+      const link = productLinks.find(item);
       const rfq = new RFQ({
         customerName, email, phone, company,
         deliveryLocation: location,
         productCategory: item.category,
         productName: item.productName,
+        sourceProductId: link ? link.productId : (item.productId ? String(item.productId) : undefined),
+        sourceSupplierId: link?.supplierId,
         quantity: item.quantity,
         unit: item.unit,
         status: 'pending',
@@ -104,6 +112,7 @@ export const submitRFQ = async (req: Request, res: Response) => {
           materials,
           deliveryLocation: location || 'India',
           totalEstimatedValue: undefined,
+          directSupplierIds: [...new Set(rfqs.map(rfq => String(rfq.sourceSupplierId)).filter(id => id && id !== 'undefined'))],
         });
         console.log('✅ RFQ routing complete:', routingResult);
       } catch (routingError: any) {
@@ -157,13 +166,29 @@ export const getCustomerRFQs = async (req: Request, res: Response) => {
   }
 };
 
-// Supplier: Get assigned RFQs
+// Supplier: Get RFQs this supplier should answer
 export const getSupplierRFQs = async (req: AuthRequest, res: Response) => {
   try {
     const supplierId = req.supplier._id;
+    const supplierKey = String(supplierId);
+    const context = await loadSupplierMatchContext(supplierId);
 
-    const rfqs = await RFQ.find({ assignedSupplier: supplierId })
-      .sort({ createdAt: -1 });
+    const [assigned, candidates] = await Promise.all([
+      RFQ.find({ $or: [{ assignedSupplier: supplierId }, { sourceSupplierId: supplierId }] })
+        .sort({ createdAt: -1 }),
+      context ? rfqCandidates(supplierKey) : Promise.resolve([] as any[]),
+    ]);
+
+    const byId = new Map(assigned.map(rfq => [String(rfq._id), rfq]));
+    for (const rfq of candidates) {
+      if (byId.has(String(rfq._id))) continue;
+      if (isLinkedToSupplier(rfq, supplierKey) || (context && matchRfq(context, rfq).matched)) {
+        byId.set(String(rfq._id), rfq);
+      }
+    }
+
+    const rfqs = [...byId.values()]
+      .sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
     res.json({
       success: true,

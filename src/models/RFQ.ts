@@ -9,6 +9,10 @@ export interface IRFQ extends Document {
   company?: string;
   productCategory: string;
   productName: string;
+  // Set when the buyer sent the request from a supplier's product page,
+  // so it can be routed without guessing from category text.
+  sourceProductId?: string;
+  sourceSupplierId?: mongoose.Types.ObjectId;
   quantity: number;
   unit: string;
   specifications?: string;
@@ -51,6 +55,11 @@ const RFQSchema = new Schema<IRFQ>(
     productName: {
       type: String,
       required: true,
+    },
+    sourceProductId: String,
+    sourceSupplierId: {
+      type: Schema.Types.ObjectId,
+      ref: 'Supplier',
     },
     quantity: {
       type: Number,
@@ -106,5 +115,8 @@ RFQSchema.pre('save', async function (next) {
   }
   next();
 });
+
+// Buyer requests routed straight to the supplier whose product page they came from.
+RFQSchema.index({ sourceSupplierId: 1, createdAt: -1 });
 
 export default mongoose.model<IRFQ>('RFQ', RFQSchema);

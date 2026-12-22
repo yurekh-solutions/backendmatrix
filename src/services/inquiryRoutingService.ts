@@ -12,6 +12,7 @@
 import Supplier from '../models/Supplier';
 import Product from '../models/Product';
 import Lead from '../models/Lead';
+import { buildMatchContext, matchRequest } from './leadMatching';
 import { generateWhatsAppWebURL } from '../utils/whatsappService';
 import { emitNewLead } from '../sockets/chatSocket';
 import { notifySupplierNewLead } from '../utils/notifications';
@@ -35,6 +36,8 @@ interface InquiryData {
   materials: MaterialItem[];
   deliveryLocation: string;
   totalEstimatedValue?: number;
+  /** Suppliers whose product page the buyer sent this request from. */
+  directSupplierIds?: Array<string | mongoose.Types.ObjectId>;
 }
 
 interface MatchedSupplier {
@@ -47,96 +50,59 @@ interface MatchedSupplier {
 }
 
 /**
- * Find suppliers that match the inquiry based on categories
+ * Find the suppliers who should see this request.
+ *
+ * A supplier qualifies when the buyer sent the request from their own
+ * product page, or when the request wording matches what they sell.
+ * Uses the shared matcher so this page, the supplier inquiry list and
+ * the leads page can never disagree.
  */
-export async function findMatchingSuppliers(materials: MaterialItem[]): Promise<MatchedSupplier[]> {
-  // Extract unique categories from materials
-  const categories = [...new Set(materials.map(m => m.category.toLowerCase()))];
-  
-  console.log('🔍 Finding suppliers for categories:', categories);
+export async function findMatchingSuppliers(
+  materials: MaterialItem[],
+  directSupplierIds: Array<string | mongoose.Types.ObjectId> = []
+): Promise<MatchedSupplier[]> {
+  const linked = new Set(directSupplierIds.map(id => String(id)));
+  console.log('🔍 Matching suppliers to request:', materials.map(m => `${m.materialName} [${m.category}]`).join(', '));
 
-  // Find approved suppliers who offer these categories
+  const suppliers = await Supplier.find({ status: 'approved', isActive: true })
+    .select('companyName email phone productsOffered').lean();
+  if (!suppliers.length) {
+    console.log('⚠️  No approved suppliers to match against');
+    return [];
+  }
+
+  const products = await Product.find({
+    supplierId: { $in: suppliers.map(s => s._id) },
+    status: 'active',
+  }).select('supplierId name category subcategory').lean();
+
+  const productsBySupplier = new Map<string, typeof products>();
+  for (const product of products) {
+    const key = String(product.supplierId);
+    productsBySupplier.set(key, [...(productsBySupplier.get(key) || []), product]);
+  }
+
+  const requestPhrases = materials.flatMap(m => [m.category, m.materialName]);
   const matchingSuppliers: MatchedSupplier[] = [];
 
-  // Strategy 1: Match by supplier's productsOffered array
-  const suppliersByProducts = await Supplier.find({
-    status: 'approved',
-    isActive: true,
-    productsOffered: { 
-      $elemMatch: { 
-        $regex: new RegExp(categories.join('|'), 'i') 
-      } 
-    }
-  });
+  for (const supplier of suppliers) {
+    const supplierId = String(supplier._id);
+    const ownProducts = productsBySupplier.get(supplierId) || [];
+    const result = matchRequest(buildMatchContext(supplier.productsOffered, ownProducts), requestPhrases);
+    const isDirect = linked.has(supplierId);
+    if (!result.matched && !isDirect) continue;
 
-  for (const supplier of suppliersByProducts) {
-    const matchedCats = supplier.productsOffered.filter(p => 
-      categories.some(c => p.toLowerCase().includes(c))
-    );
-    
     matchingSuppliers.push({
       supplierId: supplier._id as mongoose.Types.ObjectId,
       companyName: supplier.companyName,
       email: supplier.email,
       phone: supplier.phone,
-      matchScore: matchedCats.length * 10,
-      matchedCategories: matchedCats
+      // A buyer standing on this supplier's page beats a word match.
+      matchScore: isDirect ? 100 : result.words.length * 10 + ownProducts.length * 5,
+      matchedCategories: result.matched
+        ? result.categories
+        : [...new Set(ownProducts.map(p => p.category).filter(Boolean))].slice(0, 3),
     });
-  }
-
-  // Strategy 2: Match by products the supplier has listed
-  const productMatches = await Product.aggregate([
-    {
-      $match: {
-        status: 'active',
-        category: { $regex: new RegExp(categories.join('|'), 'i') }
-      }
-    },
-    {
-      $group: {
-        _id: '$supplierId',
-        matchedProducts: { $addToSet: '$category' },
-        productCount: { $sum: 1 }
-      }
-    },
-    {
-      $lookup: {
-        from: 'suppliers',
-        localField: '_id',
-        foreignField: '_id',
-        as: 'supplier'
-      }
-    },
-    { $unwind: '$supplier' },
-    {
-      $match: {
-        'supplier.status': 'approved',
-        'supplier.isActive': true
-      }
-    }
-  ]);
-
-  for (const match of productMatches) {
-    const existing = matchingSuppliers.find(
-      s => s.supplierId.toString() === match._id.toString()
-    );
-
-    if (existing) {
-      // Boost score for suppliers with actual products
-      existing.matchScore += match.productCount * 5;
-      existing.matchedCategories = [
-        ...new Set([...existing.matchedCategories, ...match.matchedProducts])
-      ];
-    } else {
-      matchingSuppliers.push({
-        supplierId: match._id,
-        companyName: match.supplier.companyName,
-        email: match.supplier.email,
-        phone: match.supplier.phone,
-        matchScore: match.productCount * 5,
-        matchedCategories: match.matchedProducts
-      });
-    }
   }
 
   // Sort by match score (highest first)
@@ -352,7 +318,7 @@ export async function routeInquiryToSuppliers(inquiry: InquiryData): Promise<{
   console.log('='.repeat(60));
 
   // Step 1: Find matching suppliers
-  const matchedSuppliers = await findMatchingSuppliers(inquiry.materials);
+  const matchedSuppliers = await findMatchingSuppliers(inquiry.materials, inquiry.directSupplierIds || []);
   
   if (matchedSuppliers.length === 0) {
     console.log('⚠️  No matching suppliers found');

@@ -9,6 +9,14 @@ import RFQ from '../models/RFQ';
 import Order from '../models/Order';
 import Supplier from '../models/Supplier';
 import { Types } from 'mongoose';
+import {
+  isLinkedToSupplier,
+  loadSupplierMatchContext,
+  matchMaterialInquiry,
+  matchRfq,
+  materialInquiryCandidates,
+  rfqCandidates,
+} from '../services/leadMatching';
 
 // Auto Reply Controllers
 export const getAutoReplies = async (req: any, res: Response) => {
@@ -168,26 +176,36 @@ export const getLeads = async (req: any, res: Response) => {
     // 1. Direct leads assigned to this supplier
     const directLeads = await Lead.find(filter).sort({ score: -1, createdAt: -1 });
 
-    // 2. If supplier is approved, also pull MI + RFQ by category
-    const supplier = await Supplier.findById(supplierId).select('productsOffered status');
+    // 2. Buyer requests that fit this supplier: requests sent from their own
+    //    product page, plus requests whose wording matches what they sell.
     const mergedLeads: any[] = [...directLeads];
+    // An inquiry already turned into a lead must not appear a second time.
+    const alreadySeen = new Set(
+      directLeads.map((lead: any) => String(lead.inquiryRef || '')).filter(Boolean)
+    );
+    const matchContext = await loadSupplierMatchContext(supplierId);
 
-    if (supplier?.status === 'approved' && (supplier.productsOffered || []).length > 0) {
-      const supplierCategories: string[] = (supplier.productsOffered || []).map((p: string) => p.toLowerCase());
-      const categoryPatterns = supplierCategories.map((c: string) => new RegExp(c.replace(/[-/]/g, '.'), 'i'));
-
-      // Material Inquiries matching category
-      const miDocs = await MaterialInquiry.find({
-        'materials.category': { $in: categoryPatterns }
-      }).sort({ createdAt: -1 }).limit(100);
+    if (matchContext) {
+      const supplierKey = String(supplierId);
+      const [miDocs, rfqDocs] = await Promise.all([
+        materialInquiryCandidates(supplierKey),
+        rfqCandidates(supplierKey),
+      ]);
 
       for (const mi of miDocs) {
+        const inquiryNumber = String((mi as any).inquiryNumber || '');
+        if (alreadySeen.has(inquiryNumber)) continue;
+        const linked = isLinkedToSupplier(mi, supplierKey);
+        const match = matchMaterialInquiry(matchContext, mi as any);
+        if (!linked && !match.matched) continue;
+
         const firstMat = (mi as any).materials?.[0];
         const budgetRaw = (mi as any).estimatedBudget || (mi as any).budget || 0;
         const budget = typeof budgetRaw === 'string'
           ? parseFloat(budgetRaw.replace(/[^0-9.]/g, '')) || 0
           : (budgetRaw || 0);
-        const score = budget > 500000 ? 88 : budget > 100000 ? 72 : budget > 50000 ? 60 : 45;
+        const score = linked ? 92 : budget > 500000 ? 88 : budget > 100000 ? 72 : budget > 50000 ? 60 : 45;
+        alreadySeen.add(inquiryNumber);
         mergedLeads.push({
           _id: mi._id,
           company: (mi as any).companyName || 'Unknown Buyer',
@@ -196,23 +214,28 @@ export const getLeads = async (req: any, res: Response) => {
           score,
           potential: budget,
           status: 'new',
-          productInterest: firstMat?.name || firstMat?.category || 'Material Inquiry',
+          productInterest: firstMat?.materialName || firstMat?.category || 'Material Inquiry',
           inquiryCount: (mi as any).materials?.length || 1,
           sourceType: 'material_inquiry',
           inquiryNumber: (mi as any).inquiryNumber,
+          chatThreadId: inquiryNumber,
+          matchedOn: linked ? ['your product'] : match.words,
+          fromYourProductPage: linked,
           createdAt: (mi as any).createdAt,
         });
       }
 
-      // RFQs matching product category
-      const rfqDocs = await RFQ.find({
-        productCategory: { $in: categoryPatterns }
-      }).sort({ createdAt: -1 }).limit(100);
-
       for (const rfq of rfqDocs) {
+        const inquiryNumber = String((rfq as any).inquiryNumber || '');
+        if (alreadySeen.has(inquiryNumber)) continue;
+        const linked = isLinkedToSupplier(rfq, supplierKey);
+        const match = matchRfq(matchContext, rfq as any);
+        if (!linked && !match.matched) continue;
+
         const qty = (rfq as any).quantity || 0;
         const baseVal = qty * 1000;
-        const score = baseVal > 500000 ? 85 : baseVal > 100000 ? 70 : 50;
+        const score = linked ? 90 : baseVal > 500000 ? 85 : baseVal > 100000 ? 70 : 50;
+        alreadySeen.add(inquiryNumber);
         mergedLeads.push({
           _id: rfq._id,
           company: (rfq as any).companyName || 'Unknown Buyer',
@@ -225,6 +248,9 @@ export const getLeads = async (req: any, res: Response) => {
           inquiryCount: 1,
           sourceType: 'rfq',
           inquiryNumber: (rfq as any).inquiryNumber,
+          chatThreadId: inquiryNumber,
+          matchedOn: linked ? ['your product'] : match.words,
+          fromYourProductPage: linked,
           createdAt: (rfq as any).createdAt,
         });
       }

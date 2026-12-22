@@ -15,7 +15,12 @@ export interface IMaterialInquiry extends Document {
     unit: string;
     targetPrice?: number;
     requiredByDate?: Date;
+    // Filled when the buyer asked about a product a supplier already listed.
+    productId?: string;
+    supplierId?: mongoose.Types.ObjectId;
   }>;
+  // Suppliers whose product pages this request started from.
+  linkedSupplierIds?: mongoose.Types.ObjectId[];
   deliveryLocation: string;
   deliveryAddress?: string;
   totalEstimatedValue?: number;
@@ -86,8 +91,11 @@ const MaterialInquirySchema = new Schema<IMaterialInquiry>(
         },
         targetPrice: Number,
         requiredByDate: Date,
+        productId: String,
+        supplierId: { type: Schema.Types.ObjectId, ref: 'Supplier' },
       },
     ],
+    linkedSupplierIds: [{ type: Schema.Types.ObjectId, ref: 'Supplier' }],
     deliveryLocation: {
       type: String,
       required: true,
@@ -174,6 +182,7 @@ MaterialInquirySchema.pre('save', function (next) {
 
 // Indexes for better query performance
 MaterialInquirySchema.index({ status: 1, createdAt: -1 });
+MaterialInquirySchema.index({ linkedSupplierIds: 1, createdAt: -1 });
 MaterialInquirySchema.index({ email: 1 });
 MaterialInquirySchema.index({ priority: 1, status: 1 });
 
