@@ -37,6 +37,17 @@ export interface IProduct extends Document {
   };
   status: 'active' | 'inactive' | 'pending' | 'rejected';
   rejectionReason?: string;
+  /** How the listing reached us: typed one by one, or read out of the supplier's sheet. */
+  source?: 'manual' | 'uploaded';
+  sourceFile?: string;
+  importedAt?: Date;
+  /** Not stored. Filled by the admin review view with the live number from the stock ledger. */
+  stockLedger?: {
+    quantity: number;
+    reserved: number;
+    unit: string;
+    reconciled: boolean;
+  };
   createdAt: Date;
   updatedAt: Date;
 }
@@ -106,6 +117,13 @@ const ProductSchema = new Schema<IProduct>(
     rejectionReason: {
       type: String,
     },
+    source: {
+      type: String,
+      enum: ['manual', 'uploaded'],
+      default: 'manual',
+    },
+    sourceFile: String,
+    importedAt: Date,
   },
   { timestamps: true }
 );
