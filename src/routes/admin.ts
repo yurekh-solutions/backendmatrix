@@ -10,7 +10,8 @@ import {
   getStatistics,
   getAllProducts,
   approveProduct,
-  rejectProduct
+  rejectProduct,
+  bulkApproveProducts
 } from '../controllers/adminController';
 import {
   getAutoReplies,
@@ -57,6 +58,8 @@ router.get('/statistics', getStatistics);
 
 // Product routes
 router.get('/products', getAllProducts);
+// One click for a whole uploaded sheet, otherwise 137 rows means 137 clicks
+router.post('/products/bulk-approve', bulkApproveProducts);
 router.put('/products/:id/approve', approveProduct);
 router.put('/products/:id/reject', rejectProduct);
 

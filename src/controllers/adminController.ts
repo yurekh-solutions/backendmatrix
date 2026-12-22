@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import Supplier from '../models/Supplier';
 import Product from '../models/Product';
+import Inventory from '../models/Inventory';
 import { sendEmail } from '../config/email';
 import { approvalEmailTemplate, rejectionEmailTemplate } from '../utils/emailTemplates';
 import { notifyProductApproved, notifyProductRejected } from '../utils/notifications';
@@ -312,10 +313,13 @@ export const getStatistics = async (req: AuthRequest, res: Response) => {
 
 export const getAllProducts = async (req: AuthRequest, res: Response) => {
   try {
-    const { status, search, page = 1, limit = 50 } = req.query;
+    const { status, search, source, page = 1, limit = 50 } = req.query;
     
     const query: any = {};
     if (status && status !== 'all') query.status = status;
+    // 'uploaded' means the listing came out of an Excel / Tally sheet rather than a form.
+    if (source === 'uploaded') query.source = 'uploaded';
+    else if (source === 'manual') query.source = { $ne: 'uploaded' };
     if (search) {
       query.$or = [
         { name: { $regex: search, $options: 'i' } },
@@ -330,11 +334,28 @@ export const getAllProducts = async (req: AuthRequest, res: Response) => {
       .skip((Number(page) - 1) * Number(limit));
     
     const total = await Product.countDocuments(query);
+
+    // The real stock number lives in the inventory ledger, so an uploaded listing can be
+    // judged on what the supplier actually has instead of the placeholder on the product.
+    const ledgerRows = products.length
+      ? await Inventory.find({ productId: { $in: products.map(product => product._id) } })
+        .select('productId stock reconciledAt').lean()
+      : [];
+    const ledgers = new Map<string, any>(ledgerRows.map((row: any) => [String(row.productId), row]));
     
     // Convert relative image paths to absolute URLs
     const apiUrl = process.env.API_URL || process.env.RENDER_EXTERNAL_URL || 'http://localhost:5000';
     const productsWithFullImageUrls = products.map(product => {
       const productObj = product.toObject();
+      const ledger = ledgers.get(String(productObj._id));
+      if (ledger?.stock) {
+        productObj.stockLedger = {
+          quantity: Number(ledger.stock.currentQuantity) || 0,
+          reserved: Number(ledger.stock.reservedQuantity) || 0,
+          unit: ledger.stock.unit || 'units',
+          reconciled: Boolean(ledger.reconciledAt),
+        };
+      }
       if (productObj.image) {
         // First sanitize the image path (remove filesystem paths)
         const cleanPath = sanitizeImagePath(productObj.image);
@@ -406,6 +427,43 @@ export const rejectProduct = async (req: AuthRequest, res: Response) => {
       success: true,
       message: 'Product rejected',
       data: product
+    });
+  } catch (error: any) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * A supplier's sheet can hold two hundred listings, so approving them one click at a time is
+ * not workable. No notifyProductApproved call here on purpose: that mails once per product,
+ * and one sheet deserves one decision, not two hundred emails.
+ */
+export const bulkApproveProducts = async (req: AuthRequest, res: Response) => {
+  try {
+    const { ids, uploadedOnly } = req.body ?? {};
+
+    const query: any = { status: 'pending' };
+    if (Array.isArray(ids) && ids.length) {
+      const valid = ids.filter((id: string) => Types.ObjectId.isValid(id)).slice(0, 500);
+      if (!valid.length) {
+        return res.status(400).json({ success: false, message: 'No valid products selected' });
+      }
+      query._id = { $in: valid.map((id: string) => new Types.ObjectId(id)) };
+    } else if (uploadedOnly !== true) {
+      return res.status(400).json({ success: false, message: 'Nothing selected to approve' });
+    } else {
+      query.source = 'uploaded';
+    }
+
+    const result = await Product.updateMany(query, {
+      $set: { status: 'active' },
+      $unset: { rejectionReason: '' }
+    });
+
+    res.json({
+      success: true,
+      message: `${result.modifiedCount} listing${result.modifiedCount === 1 ? '' : 's'} approved`,
+      data: { approved: result.modifiedCount, alreadyReviewed: result.matchedCount - result.modifiedCount }
     });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
