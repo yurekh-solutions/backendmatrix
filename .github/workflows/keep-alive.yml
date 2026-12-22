@@ -1,34 +1,41 @@
 name: Keep Render Backend Awake
 
-# Render free tier sleeps after 15 minutes without traffic and needs 30-60s to
-# boot, during which its edge answers without CORS headers. Scheduled workflows
-# on the free plan are regularly delayed, so this runs alongside
-# keep-alive-secondary.yml and keep-alive-tertiary.yml; three independent
-# schedules make a >15 minute idle gap very unlikely.
+# Render's free instance sleeps after 15 minutes without traffic.
+#
+# GitHub drops high-frequency cron triggers, so the old */5 schedule actually
+# fired only a handful of random times per day and the instance slept between
+# them. This workflow therefore triggers rarely (every 3 hours) and holds the
+# instance warm from inside the job: a single run pings /api/health every
+# 4 minutes for 5h40m, just under the 6h limit for one job. Staggered sibling
+# workflows in this repo and the portal repos overlap, so at least one pinger
+# is always running.
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '9 */3 * * *'
   workflow_dispatch:
 
 concurrency:
-  group: keep-alive-primary
+  group: keep-render-awake-primary
   cancel-in-progress: false
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 355
     steps:
-      - name: Ping backend health endpoint
+      - name: Hold backend warm
         run: |
-          echo "Pinging backend at $(date -u)"
-          for attempt in 1 2 3; do
-            response=$(curl -sS --max-time 100 https://backendmatrix-ritzyard.onrender.com/api/health) || true
-            if printf '%s\n' "$response" | jq -e '.success == true and .ready != false' >/dev/null 2>&1; then
-              echo "Backend is warm (attempt $attempt)"
-              exit 0
+          end=$((SECONDS + 20400))
+          while [ "$SECONDS" -lt "$end" ]; do
+            ts=$(date -u +%H:%M:%S)
+            response=$(curl -sS -w '\n%{http_code}' --max-time 100 \
+              https://backendmatrix-ritzyard.onrender.com/api/health) || true
+            code=$(printf '%s\n' "$response" | tail -n 1)
+            json=$(printf '%s\n' "$response" | sed '$d')
+            if printf '%s' "$json" | grep -q '"success":true' && ! printf '%s' "$json" | grep -q '"ready":false'; then
+              echo "$ts awake (HTTP $code)"
+            else
+              echo "$ts not ready (HTTP $code)"
             fi
-            echo "Attempt $attempt did not report ready; waiting before retry"
-            sleep 20
+            sleep 240
           done
-          echo "Backend did not report ready after 3 attempts"
-          exit 1

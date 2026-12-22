@@ -1,31 +1,34 @@
 name: Keep Render Backend Awake (secondary)
 
-# Independent schedule from keep-alive.yml so a throttled GitHub run cannot
-# leave the free Render instance idle long enough to sleep.
+# Staggered by two hours from the primary workflow so the warm windows overlap.
+# See keep-alive.yml for why the job loops instead of relying on cron frequency.
 on:
   schedule:
-    - cron: '3,17,31,45,59 * * * *'
+    - cron: '17 2,8,14,20 * * *'
   workflow_dispatch:
 
 concurrency:
-  group: keep-alive-secondary
+  group: keep-render-awake-secondary
   cancel-in-progress: false
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 355
     steps:
-      - name: Ping backend health endpoint
+      - name: Hold backend warm
         run: |
-          echo "Pinging backend at $(date -u)"
-          for attempt in 1 2; do
-            response=$(curl -sS --max-time 100 https://backendmatrix-ritzyard.onrender.com/api/health) || true
-            if printf '%s\n' "$response" | jq -e '.success == true and .ready != false' >/dev/null 2>&1; then
-              echo "Backend is warm (attempt $attempt)"
-              exit 0
+          end=$((SECONDS + 20400))
+          while [ "$SECONDS" -lt "$end" ]; do
+            ts=$(date -u +%H:%M:%S)
+            response=$(curl -sS -w '\n%{http_code}' --max-time 100 \
+              https://backendmatrix-ritzyard.onrender.com/api/health) || true
+            code=$(printf '%s\n' "$response" | tail -n 1)
+            json=$(printf '%s\n' "$response" | sed '$d')
+            if printf '%s' "$json" | grep -q '"success":true' && ! printf '%s' "$json" | grep -q '"ready":false'; then
+              echo "$ts awake (HTTP $code)"
+            else
+              echo "$ts not ready (HTTP $code)"
             fi
-            echo "Attempt $attempt did not report ready; waiting before retry"
-            sleep 25
+            sleep 240
           done
-          echo "Backend did not report ready after 2 attempts"
-          exit 1
