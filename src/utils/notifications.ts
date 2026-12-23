@@ -350,9 +350,8 @@ export const notifySupplierApplicationReceived = (supplier: any, isReapplication
           ['Email', supplier.email],
           ['Phone', supplier.phone],
           ['Business type', supplier.businessType],
+          ['Status', statusLabel(supplier.status) || 'Pending review'],
         ],
-        ctaText: 'Review in admin panel',
-        ctaUrl: ADMIN_URL,
         footerText: 'Internal RitzYard admin notification.',
       })
     );
