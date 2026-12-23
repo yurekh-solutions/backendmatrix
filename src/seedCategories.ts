@@ -86,15 +86,18 @@ const seedCategories = async () => {
     await mongoose.connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/supplier-onboarding');
     console.log('✅ Connected to MongoDB');
 
-    // Clear existing categories
-    await Category.deleteMany({});
-    console.log('🗑️  Cleared existing categories');
-
-    // Insert default categories
-    await Category.insertMany(defaultCategories);
-    console.log('✅ Default categories seeded successfully');
-
-    console.log('\n📊 Seeded Categories:');
+    // Each default is written by slug, so re-running keeps the admin's edits and never
+    // touches a category a supplier requested. Nothing here is deleted.
+    for (const category of defaultCategories) {
+      await Category.updateOne(
+        { slug: category.slug },
+        { $set: { name: category.name, icon: category.icon, status: 'approved', isActive: true, isCustom: false },
+          $setOnInsert: { subcategories: category.subcategories } },
+        { upsert: true },
+      );
+      console.log(`✅ ${category.name}`);
+    }
+    console.log('\n📊 Categories ready:');
     defaultCategories.forEach((cat) => {
       console.log(`   ${cat.icon} ${cat.name} (${cat.subcategories.length} subcategories)`);
     });
