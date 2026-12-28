@@ -1,5 +1,6 @@
  import { Request, Response } from 'express';
 import Supplier from '../models/Supplier';
+import OnboardingOtp from '../models/OnboardingOtp';
 import Lead from '../models/Lead';
 import MaterialInquiry from '../models/MaterialInquiry';
 import RFQ from '../models/RFQ';
@@ -9,6 +10,20 @@ import bcrypt from 'bcryptjs';
 import cloudinary from '../config/cloudinary';
 import { generateWhatsAppWebURL } from '../utils/whatsappService';
 import { notifySupplierApplicationReceived } from '../utils/notifications';
+import { sendEmail } from '../config/email';
+import { onboardingOtpEmailTemplate } from '../utils/emailTemplates';
+import {
+  OTP_TTL_MS,
+  OTP_RESEND_COOLDOWN_MS,
+  OTP_WINDOW_MS,
+  OTP_MAX_PER_WINDOW,
+  OTP_MAX_ATTEMPTS,
+  generateOtp,
+  hashOtp,
+  verifyOtpHash,
+  issueEmailVerificationToken,
+  verifyEmailVerificationToken,
+} from '../utils/onboardingOtp';
 import { Types } from 'mongoose';
 import { discardSupplierDocument, persistSupplierDocument, SUPPLIER_DOCUMENT_TYPES } from '../config/multer';
 import {
@@ -22,6 +37,140 @@ import {
 
 // RitzYard admin WhatsApp number for all notifications
 const RITZYARD_ADMIN_PHONE = process.env.RITZYARD_ADMIN_PHONE || '919136242706';
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// Seller onboarding document rules (see Onboarding Required Documents).
+const ENTITY_TYPES = ['proprietorship', 'llp', 'private_limited'] as const;
+type EntityType = typeof ENTITY_TYPES[number];
+const BASE_REQUIRED_DOCUMENTS = ['pan', 'gst', 'bankProof', 'addressProof'] as const;
+const ENTITY_REQUIRED_DOCUMENTS: Record<EntityType, readonly string[]> = {
+  proprietorship: [],
+  llp: ['incorporationCertificate', 'llpAgreement', 'partnerDocs', 'partnerResolution', 'partnerList'],
+  private_limited: ['incorporationCertificate', 'moaAoa', 'directorDocs', 'boardResolution', 'shareholderList'],
+};
+
+export const sendOnboardingOtp = async (req: Request, res: Response) => {
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const contactPerson = typeof req.body?.contactPerson === 'string' ? req.body.contactPerson.trim().slice(0, 80) : '';
+    if (!EMAIL_PATTERN.test(email)) {
+      return res.status(400).json({ success: false, message: 'Enter a valid email address' });
+    }
+
+    const existingSupplier = await Supplier.findOne({ email }).select('status');
+    if (existingSupplier?.status === 'approved') {
+      return res.status(400).json({
+        success: false,
+        message: 'A supplier with this email is already registered and approved',
+      });
+    }
+
+    const now = new Date();
+    const existing = await OnboardingOtp.findOne({ email });
+    if (existing) {
+      const waitMs = OTP_RESEND_COOLDOWN_MS - (now.getTime() - existing.lastSentAt.getTime());
+      if (waitMs > 0) {
+        const resendAfterSeconds = Math.ceil(waitMs / 1000);
+        return res.status(429).json({
+          success: false,
+          message: `Please wait ${resendAfterSeconds}s before requesting a new code`,
+          resendAfterSeconds,
+        });
+      }
+    }
+
+    const inWindow = !!existing && now.getTime() - existing.windowStartedAt.getTime() < OTP_WINDOW_MS;
+    const windowCount = inWindow ? existing!.windowCount : 0;
+    if (windowCount >= OTP_MAX_PER_WINDOW) {
+      return res.status(429).json({
+        success: false,
+        message: 'Too many verification codes requested. Please try again in a few minutes.',
+      });
+    }
+
+    const otp = generateOtp();
+    const sent = await sendEmail(email, 'Your RitzYard verification code', onboardingOtpEmailTemplate(otp, contactPerson));
+    if (!sent) {
+      return res.status(502).json({
+        success: false,
+        message: 'We could not send the verification code right now. Please try again shortly.',
+      });
+    }
+
+    await OnboardingOtp.findOneAndUpdate(
+      { email },
+      {
+        email,
+        otpHash: hashOtp(email, otp),
+        expiresAt: new Date(now.getTime() + OTP_TTL_MS),
+        attempts: 0,
+        lastSentAt: now,
+        windowStartedAt: inWindow ? existing!.windowStartedAt : now,
+        windowCount: windowCount + 1,
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+
+    if (process.env.NODE_ENV !== 'production') {
+      console.log(`🔐 Onboarding OTP for ${email}: ${otp}`);
+    }
+    console.log(`📧 Onboarding OTP sent to ${email}`);
+    return res.json({
+      success: true,
+      message: 'Verification code sent to your email',
+      expiresInSeconds: OTP_TTL_MS / 1000,
+      resendAfterSeconds: OTP_RESEND_COOLDOWN_MS / 1000,
+    });
+  } catch (error: any) {
+    console.error('❌ Send onboarding OTP error:', error);
+    return res.status(500).json({ success: false, message: 'Could not send the verification code. Please try again.' });
+  }
+};
+
+export const verifyOnboardingOtp = async (req: Request, res: Response) => {
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const otp = String(req.body?.otp || '').trim();
+    if (!EMAIL_PATTERN.test(email)) {
+      return res.status(400).json({ success: false, message: 'Enter a valid email address' });
+    }
+    if (!/^\d{6}$/.test(otp)) {
+      return res.status(400).json({ success: false, message: 'Enter the 6-digit verification code' });
+    }
+
+    const record = await OnboardingOtp.findOne({ email });
+    if (!record || record.expiresAt.getTime() <= Date.now()) {
+      if (record) await OnboardingOtp.deleteOne({ _id: record._id });
+      return res.status(400).json({ success: false, message: 'Verification code expired. Please request a new code.' });
+    }
+    if (record.attempts >= OTP_MAX_ATTEMPTS) {
+      return res.status(429).json({ success: false, message: 'Too many incorrect attempts. Please request a new code.' });
+    }
+    if (!verifyOtpHash(email, otp, record.otpHash)) {
+      record.attempts += 1;
+      await record.save();
+      const attemptsRemaining = Math.max(0, OTP_MAX_ATTEMPTS - record.attempts);
+      return res.status(400).json({
+        success: false,
+        message: attemptsRemaining
+          ? `Incorrect verification code. ${attemptsRemaining} attempt${attemptsRemaining === 1 ? '' : 's'} remaining.`
+          : 'Too many incorrect attempts. Please request a new code.',
+        attemptsRemaining,
+      });
+    }
+
+    await OnboardingOtp.deleteOne({ _id: record._id });
+    return res.json({
+      success: true,
+      message: 'Email verified successfully',
+      verificationToken: issueEmailVerificationToken(email),
+    });
+  } catch (error: any) {
+    console.error('❌ Verify onboarding OTP error:', error);
+    return res.status(500).json({ success: false, message: 'Could not verify the code. Please try again.' });
+  }
+};
 
 export const submitOnboarding = async (req: Request, res: Response) => {
   const storedDocumentIds: string[] = [];
@@ -39,11 +188,13 @@ export const submitOnboarding = async (req: Request, res: Response) => {
       phone,
       contactPerson,
       businessType,
+      entityType,
       password,
       address,
       businessDescription,
       productsOffered,
-      yearsInBusiness
+      yearsInBusiness,
+      emailVerificationToken
     } = req.body;
     
     // Collect missing fields for detailed error message
@@ -83,6 +234,51 @@ export const submitOnboarding = async (req: Request, res: Response) => {
       });
     }
 
+    const normalizedEmail = String(email).trim().toLowerCase();
+    if (!EMAIL_PATTERN.test(normalizedEmail)) {
+      return res.status(400).json({ success: false, message: 'Enter a valid email address' });
+    }
+
+    // Entity-specific onboarding applies to the seller document flow; older
+    // clients that omit entityType keep the legacy single-document behaviour.
+    const rawEntityType = typeof entityType === 'string' ? entityType.trim().toLowerCase() : '';
+    if (rawEntityType && !ENTITY_TYPES.includes(rawEntityType as EntityType)) {
+      return res.status(400).json({ success: false, message: 'Invalid entity type' });
+    }
+    const resolvedEntityType = rawEntityType as EntityType | '';
+    const files = req.files as { [fieldname: string]: Express.Multer.File[] };
+    // Reapplying (for example after a rejection) updates the same record and
+    // keeps documents that were not replaced by a new upload.
+    const existingSupplier = await Supplier.findOne({ email: normalizedEmail });
+
+    if (resolvedEntityType) {
+      if (!verifyEmailVerificationToken(
+        typeof emailVerificationToken === 'string' ? emailVerificationToken : '',
+        normalizedEmail
+      )) {
+        return res.status(400).json({
+          success: false,
+          code: 'EMAIL_NOT_VERIFIED',
+          message: 'Verify your email address with the one-time password before submitting your application'
+        });
+      }
+
+      const requiredDocumentTypes: readonly string[] = [
+        ...BASE_REQUIRED_DOCUMENTS,
+        ...ENTITY_REQUIRED_DOCUMENTS[resolvedEntityType]
+      ];
+      const missingDocuments = requiredDocumentTypes.filter(
+        type => !files?.[type]?.[0] && !existingSupplier?.documents?.[type]?.fileName
+      );
+      if (missingDocuments.length > 0) {
+        return res.status(400).json({
+          success: false,
+          message: `Missing required documents: ${missingDocuments.join(', ')}`,
+          missingDocuments
+        });
+      }
+    }
+
     // Validate password
     if (!password) {
       console.error('❌ Password is required');
@@ -103,9 +299,8 @@ export const submitOnboarding = async (req: Request, res: Response) => {
     const hashedPassword = await bcrypt.hash(password, 10);
     
     // Check if supplier already exists
-    const existingSupplier = await Supplier.findOne({ email });
     if (existingSupplier && existingSupplier.status === 'approved') {
-      console.log('⚠️ Supplier already exists and approved:', email);
+      console.log('⚠️ Supplier already exists and approved:', normalizedEmail);
       return res.status(400).json({
         success: false,
         message: 'A supplier with this email is already registered and approved'
@@ -113,11 +308,25 @@ export const submitOnboarding = async (req: Request, res: Response) => {
     }
     
     // Process uploaded files
-    const files = req.files as { [fieldname: string]: Express.Multer.File[] };
     const documents: any = {};
+    // Documents already on file survive a resubmission unless a replacement is uploaded.
+    if (existingSupplier?.documents) {
+      for (const type of SUPPLIER_DOCUMENT_TYPES) {
+        const existingDocument = existingSupplier.documents[type];
+        if (existingDocument?.fileName) {
+          documents[type] = {
+            fileUrl: existingDocument.fileUrl,
+            fileName: existingDocument.fileName,
+            uploadedAt: existingDocument.uploadedAt,
+            ...(existingDocument.storageId && { storageId: existingDocument.storageId }),
+            ...(existingDocument.contentType && { contentType: existingDocument.contentType }),
+          };
+        }
+      }
+    }
     const supplierId = existingSupplier?._id || new Types.ObjectId();
     let logoUrl: string | undefined = undefined;
-    if (!files?.pan?.[0]) {
+    if (!files?.pan?.[0] && !existingSupplier?.documents?.pan?.fileName) {
       return res.status(400).json({ success: false, message: 'PAN document is required' });
     }
     
@@ -153,38 +362,45 @@ export const submitOnboarding = async (req: Request, res: Response) => {
     let supplier;
     if (existingSupplier) {
       // Update existing (for reapplication)
-      console.log('🔄 Updating existing supplier application:', email);
+      console.log('🔄 Updating existing supplier application:', normalizedEmail);
       supplier = await Supplier.findByIdAndUpdate(
         existingSupplier._id,
         {
-          companyName,
-          phone,
-          contactPerson,
-          businessType,
-          password: hashedPassword,
-          address: JSON.parse(address),
-          documents,
-          businessDescription,
-          productsOffered: JSON.parse(productsOffered),
-          yearsInBusiness: Number(yearsInBusiness),
-          ...(logoUrl && { logo: logoUrl }), // Only update logo if provided
-          status: 'pending',
-          rejectionReason: undefined,
-          submittedAt: new Date(),
-          lastModified: new Date()
+          $set: {
+            companyName,
+            phone,
+            contactPerson,
+            businessType,
+            ...(resolvedEntityType && { entityType: resolvedEntityType }),
+            emailVerified: true,
+            password: hashedPassword,
+            address: JSON.parse(address),
+            documents,
+            businessDescription,
+            productsOffered: JSON.parse(productsOffered),
+            yearsInBusiness: Number(yearsInBusiness),
+            ...(logoUrl && { logo: logoUrl }), // Only update logo if provided
+            status: 'pending',
+            submittedAt: new Date(),
+            lastModified: new Date()
+          },
+          // Clear the previous review outcome so the admin sees a fresh application.
+          $unset: { rejectionReason: 1, rejectedStep: 1 }
         },
         { new: true }
       );
     } else {
       // Create new supplier
-      console.log('✨ Creating new supplier application:', email);
+      console.log('✨ Creating new supplier application:', normalizedEmail);
       supplier = await Supplier.create({
         _id: supplierId,
         companyName,
-        email,
+        email: normalizedEmail,
+        emailVerified: true,
         phone,
         contactPerson,
         businessType,
+        ...(resolvedEntityType && { entityType: resolvedEntityType }),
         password: hashedPassword,
         address: JSON.parse(address),
         documents,
@@ -198,7 +414,10 @@ export const submitOnboarding = async (req: Request, res: Response) => {
     
     if (!supplier) throw new Error('Supplier application no longer exists');
     documentsCommitted = true;
-    const previousIds = SUPPLIER_DOCUMENT_TYPES.map(type => existingSupplier?.documents[type]?.storageId).filter((id): id is string => !!id);
+    const previousIds = SUPPLIER_DOCUMENT_TYPES
+      .filter(type => files?.[type]?.[0])
+      .map(type => existingSupplier?.documents?.[type]?.storageId)
+      .filter((id): id is string => !!id);
     await Promise.allSettled(previousIds.map(discardSupplierDocument));
     console.log('✅ Supplier application submitted successfully:', supplier._id);
     if (supplier) notifySupplierApplicationReceived(supplier, !!existingSupplier);
@@ -227,8 +446,9 @@ export const checkApplicationStatus = async (req: Request, res: Response) => {
         message: 'Email is required'
       });
     }
-    
-    const supplier = await Supplier.findOne({ email }).select('-password');
+
+    const emailQuery = String(email).trim().toLowerCase();
+    const supplier = await Supplier.findOne({ email: emailQuery }).select('-password');
     
     if (!supplier) {
       return res.json({
@@ -238,6 +458,17 @@ export const checkApplicationStatus = async (req: Request, res: Response) => {
       });
     }
     
+    // A rejected supplier can reopen the form pre-filled at the step that was
+    // flagged, so previously accepted documents do not need to be re-uploaded.
+    const isRejected = supplier.status === 'rejected';
+    const documentNames: Record<string, string> = {};
+    if (isRejected) {
+      for (const type of SUPPLIER_DOCUMENT_TYPES) {
+        const fileName = supplier.documents?.[type]?.fileName;
+        if (fileName) documentNames[type] = fileName;
+      }
+    }
+
     res.json({
       success: true,
       exists: true,
@@ -247,7 +478,21 @@ export const checkApplicationStatus = async (req: Request, res: Response) => {
         companyName: supplier.companyName,
         submittedAt: supplier.submittedAt,
         rejectionReason: supplier.rejectionReason,
-        reviewedAt: supplier.reviewedAt
+        rejectedStep: isRejected ? supplier.rejectedStep : undefined,
+        reviewedAt: supplier.reviewedAt,
+        ...(isRejected && {
+          application: {
+            companyName: supplier.companyName,
+            contactPerson: supplier.contactPerson,
+            phone: supplier.phone,
+            entityType: supplier.entityType,
+            address: supplier.address,
+            businessDescription: supplier.businessDescription,
+            productsOffered: supplier.productsOffered,
+            yearsInBusiness: supplier.yearsInBusiness,
+            documents: documentNames
+          }
+        })
       }
     });
   } catch (error: any) {

@@ -84,7 +84,7 @@ export const notificationEmailTemplate = ({
               ${greeting ? `<p style="font-size:16px;margin:20px 0 6px;">${escapeHtml(greeting)}</p>` : ''}
               <p style="font-size:15px;line-height:1.6;margin:${greeting ? '0' : '20px'} 0 18px;color:#4A3D36;">${intro}</p>
               ${rows ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #F1E7E1;border-radius:10px;border-collapse:separate;overflow:hidden;margin:6px 0 18px;">${rows}</table>` : ''}
-              ${note ? `<div style="background:${t.bg};border-left:4px solid ${t.accent};padding:12px 16px;border-radius:6px;margin:0 0 18px;font-size:14px;line-height:1.5;"><strong>${escapeHtml(noteLabel)}:</strong><br>${escapeHtml(note)}</div>` : ''}
+              ${note ? `<div style="background:${t.bg};border-left:4px solid ${t.accent};padding:12px 16px;border-radius:6px;margin:0 0 18px;font-size:14px;line-height:1.5;"><strong>${escapeHtml(noteLabel)}:</strong><br>${escapeHtml(note).replace(/\r?\n/g, '<br>')}</div>` : ''}
               ${ctaText && ctaUrl ? `<table role="presentation" cellpadding="0" cellspacing="0" style="margin:8px 0 4px;"><tr><td style="background:${BRAND};border-radius:8px;"><a href="${escapeHtml(ctaUrl)}" style="display:inline-block;padding:12px 26px;color:#FFFFFF;font-size:14px;font-weight:700;text-decoration:none;">${escapeHtml(ctaText)}</a></td></tr></table>` : ''}
               <p style="font-size:13px;line-height:1.6;color:#7C6F68;margin:22px 0 0;">Need help? Reply to this email or write to <a href="mailto:support@ritzyard.ai" style="color:${BRAND};">support@ritzyard.ai</a>.</p>
             </td>
@@ -103,6 +103,17 @@ export const notificationEmailTemplate = ({
 </html>`;
 };
 
+export const onboardingOtpEmailTemplate = (otp: string, contactPerson?: string) =>
+  notificationEmailTemplate({
+    title: 'Verify your email',
+    tone: 'info',
+    greeting: contactPerson ? `Hi ${contactPerson},` : undefined,
+    intro: `Use this one-time password to verify your email address and continue your RitzYard seller onboarding. It is valid for 10 minutes.<div style="margin:18px 0 4px;font-size:32px;font-weight:700;letter-spacing:8px;color:${BRAND_DARK};">${escapeHtml(otp)}</div>`,
+    note: 'Never share this code with anyone. If you did not request it, you can ignore this email.',
+    noteLabel: 'Security note',
+    footerText: 'You are receiving this email because an email verification code was requested on RitzYard Seller.',
+  });
+
 export const approvalEmailTemplate = (companyName: string, dashboardUrl: string) =>
   notificationEmailTemplate({
     title: 'Application approved',
@@ -114,15 +125,17 @@ export const approvalEmailTemplate = (companyName: string, dashboardUrl: string)
     ctaUrl: dashboardUrl,
   });
 
-export const rejectionEmailTemplate = (companyName: string, reason: string, reapplyUrl: string) =>
+export const rejectionEmailTemplate = (companyName: string, reason: string, reapplyUrl: string, stepLabel?: string) =>
   notificationEmailTemplate({
-    title: 'Application update',
+    title: 'Application needs corrections',
     tone: 'warning',
     greeting: `Dear ${companyName},`,
     intro:
-      'Thank you for applying to become a RitzYard supplier partner. After review, we are unable to approve your application at this time.',
+      'Thank you for applying to become a RitzYard supplier partner. Our team reviewed your application and could not approve it in its current form. Your details and uploaded documents are saved — open your application below, fix only what was flagged and resubmit it for review.',
+    details: stepLabel ? [['Needs correction in', stepLabel]] : [],
     note: reason,
-    noteLabel: 'Reason',
+    noteLabel: 'Reason for rejection',
     ctaText: 'Update and reapply',
     ctaUrl: reapplyUrl,
+    footerText: 'You are receiving this email because you applied to sell on RitzYard.',
   });

@@ -86,7 +86,12 @@ export const uploadProductImage = multer({
   }
 });
 
-export const SUPPLIER_DOCUMENT_TYPES = ['pan', 'gst', 'cin', 'bankProof', 'businessLicense', 'aadhaar'] as const;
+export const SUPPLIER_DOCUMENT_TYPES = [
+  'pan', 'gst', 'cin', 'bankProof', 'businessLicense', 'aadhaar',
+  'udyam', 'addressProof', 'shopLicense', 'incorporationCertificate',
+  'llpAgreement', 'partnerDocs', 'partnerResolution', 'partnerList',
+  'moaAoa', 'directorDocs', 'boardResolution', 'shareholderList'
+] as const;
 export type SupplierDocumentType = typeof SUPPLIER_DOCUMENT_TYPES[number];
 export const isSupplierDocumentType = (value: string): value is SupplierDocumentType =>
   (SUPPLIER_DOCUMENT_TYPES as readonly string[]).includes(value);
@@ -96,7 +101,7 @@ export const uploadSupplierFiles = multer({
   storage: multer.memoryStorage(),
   fileFilter: (req, file, cb) => file.fieldname === 'logo'
     ? imageFilter(req, file, cb) : documentFilter(req, file, cb),
-  limits: { fileSize: 5 * 1024 * 1024, files: 7, fields: 30, parts: 37 }
+  limits: { fileSize: 5 * 1024 * 1024, files: 20, fields: 40, parts: 60 }
 });
 
 export const supplierDocumentMime = (filename: string): string => {

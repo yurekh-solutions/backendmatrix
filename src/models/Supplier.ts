@@ -1,12 +1,17 @@
 import mongoose, { Document, Schema } from 'mongoose';
 
+export type SupplierEntityType = 'proprietorship' | 'llp' | 'private_limited';
+export type SupplierRejectionStep = 'company' | 'business' | 'documents';
+
 export interface ISupplier extends Document {
   // Basic Information
   companyName: string;
   email: string;
+  emailVerified?: boolean;
   phone: string;
   contactPerson: string;
   businessType: 'business' | 'individual';
+  entityType?: SupplierEntityType;
   logo?: string; // Company logo URL (stored in Cloudinary)
   
   // Address
@@ -62,6 +67,90 @@ export interface ISupplier extends Document {
       storageId?: string;
       contentType?: string;
     };
+    udyam?: {
+      fileUrl: string;
+      fileName: string;
+      uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
+    };
+    addressProof?: {
+      fileUrl: string;
+      fileName: string;
+      uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
+    };
+    shopLicense?: {
+      fileUrl: string;
+      fileName: string;
+      uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
+    };
+    incorporationCertificate?: {
+      fileUrl: string;
+      fileName: string;
+      uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
+    };
+    llpAgreement?: {
+      fileUrl: string;
+      fileName: string;
+      uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
+    };
+    partnerDocs?: {
+      fileUrl: string;
+      fileName: string;
+      uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
+    };
+    partnerResolution?: {
+      fileUrl: string;
+      fileName: string;
+      uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
+    };
+    partnerList?: {
+      fileUrl: string;
+      fileName: string;
+      uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
+    };
+    moaAoa?: {
+      fileUrl: string;
+      fileName: string;
+      uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
+    };
+    directorDocs?: {
+      fileUrl: string;
+      fileName: string;
+      uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
+    };
+    boardResolution?: {
+      fileUrl: string;
+      fileName: string;
+      uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
+    };
+    shareholderList?: {
+      fileUrl: string;
+      fileName: string;
+      uploadedAt: Date;
+      storageId?: string;
+      contentType?: string;
+    };
   };
   
   // Business Details
@@ -81,6 +170,7 @@ export interface ISupplier extends Document {
   // Status & Review
   status: 'pending' | 'approved' | 'rejected';
   rejectionReason?: string;
+  rejectedStep?: SupplierRejectionStep;
   reviewedBy?: mongoose.Types.ObjectId;
   reviewedAt?: Date;
   
@@ -110,6 +200,10 @@ const supplierSchema = new Schema<ISupplier>({
     lowercase: true,
     trim: true
   },
+  emailVerified: {
+    type: Boolean,
+    default: false
+  },
   phone: {
     type: String,
     required: true
@@ -122,6 +216,10 @@ const supplierSchema = new Schema<ISupplier>({
     type: String,
     enum: ['business', 'individual'],
     required: true
+  },
+  entityType: {
+    type: String,
+    enum: ['proprietorship', 'llp', 'private_limited']
   },
   logo: {
     type: String
@@ -175,6 +273,90 @@ const supplierSchema = new Schema<ISupplier>({
       uploadedAt: Date,
       storageId: String,
       contentType: String
+    },
+    udyam: {
+      fileUrl: String,
+      fileName: String,
+      uploadedAt: Date,
+      storageId: String,
+      contentType: String
+    },
+    addressProof: {
+      fileUrl: String,
+      fileName: String,
+      uploadedAt: Date,
+      storageId: String,
+      contentType: String
+    },
+    shopLicense: {
+      fileUrl: String,
+      fileName: String,
+      uploadedAt: Date,
+      storageId: String,
+      contentType: String
+    },
+    incorporationCertificate: {
+      fileUrl: String,
+      fileName: String,
+      uploadedAt: Date,
+      storageId: String,
+      contentType: String
+    },
+    llpAgreement: {
+      fileUrl: String,
+      fileName: String,
+      uploadedAt: Date,
+      storageId: String,
+      contentType: String
+    },
+    partnerDocs: {
+      fileUrl: String,
+      fileName: String,
+      uploadedAt: Date,
+      storageId: String,
+      contentType: String
+    },
+    partnerResolution: {
+      fileUrl: String,
+      fileName: String,
+      uploadedAt: Date,
+      storageId: String,
+      contentType: String
+    },
+    partnerList: {
+      fileUrl: String,
+      fileName: String,
+      uploadedAt: Date,
+      storageId: String,
+      contentType: String
+    },
+    moaAoa: {
+      fileUrl: String,
+      fileName: String,
+      uploadedAt: Date,
+      storageId: String,
+      contentType: String
+    },
+    directorDocs: {
+      fileUrl: String,
+      fileName: String,
+      uploadedAt: Date,
+      storageId: String,
+      contentType: String
+    },
+    boardResolution: {
+      fileUrl: String,
+      fileName: String,
+      uploadedAt: Date,
+      storageId: String,
+      contentType: String
+    },
+    shareholderList: {
+      fileUrl: String,
+      fileName: String,
+      uploadedAt: Date,
+      storageId: String,
+      contentType: String
     }
   },
   businessDescription: {
@@ -203,6 +385,10 @@ const supplierSchema = new Schema<ISupplier>({
   },
   rejectionReason: {
     type: String
+  },
+  rejectedStep: {
+    type: String,
+    enum: ['company', 'business', 'documents']
   },
   reviewedBy: {
     type: Schema.Types.ObjectId,

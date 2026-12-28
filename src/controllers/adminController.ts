@@ -214,6 +214,7 @@ export const approveSupplier = async (req: AuthRequest, res: Response) => {
     }
     supplier.reviewedAt = new Date();
     supplier.rejectionReason = undefined;
+    supplier.rejectedStep = undefined;
     
     await supplier.save();
     
@@ -242,11 +243,20 @@ export const approveSupplier = async (req: AuthRequest, res: Response) => {
 
 export const rejectSupplier = async (req: AuthRequest, res: Response) => {
   try {
-    const { reason } = req.body;
+    const { reason, rejectedStep } = req.body;
     
     if (!reason || reason.trim() === '') {
       return res.status(400).json({ success: false, message: 'Rejection reason is required' });
     }
+
+    const REJECTION_STEP_LABELS: Record<string, string> = {
+      company: 'Step 1 - Company information',
+      business: 'Step 2 - Business details',
+      documents: 'Step 3 - Documents',
+    };
+    const resolvedStep = typeof rejectedStep === 'string' && REJECTION_STEP_LABELS[rejectedStep]
+      ? (rejectedStep as 'company' | 'business' | 'documents')
+      : undefined;
     
     const supplier = await Supplier.findById(req.params.id);
     
@@ -256,6 +266,7 @@ export const rejectSupplier = async (req: AuthRequest, res: Response) => {
     
     supplier.status = 'rejected';
     supplier.rejectionReason = reason;
+    supplier.rejectedStep = resolvedStep;
     if (req.admin) {
       supplier.reviewedBy = req.admin._id || req.admin.id;
     }
@@ -266,9 +277,15 @@ export const rejectSupplier = async (req: AuthRequest, res: Response) => {
     // Send rejection email
     let emailSent = false;
     try {
-      const reapplyUrl = `${SUPPLIER_PORTAL_URL}/onboarding`;
-      const emailHtml = rejectionEmailTemplate(supplier.companyName, reason, reapplyUrl);
-      emailSent = await sendEmail(supplier.email, 'Update on your RitzYard supplier application', emailHtml);
+      // Resume link carries the email so the portal can prefill the form.
+      const reapplyUrl = `${SUPPLIER_PORTAL_URL}/onboarding?email=${encodeURIComponent(supplier.email)}`;
+      const emailHtml = rejectionEmailTemplate(
+        supplier.companyName,
+        reason,
+        reapplyUrl,
+        resolvedStep ? REJECTION_STEP_LABELS[resolvedStep] : undefined
+      );
+      emailSent = await sendEmail(supplier.email, 'Your RitzYard supplier application needs corrections', emailHtml);
     } catch (emailError) {
       console.error('Failed to send rejection email:', emailError);
       // Don't fail the rejection if email fails

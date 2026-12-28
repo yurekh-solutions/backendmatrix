@@ -1,5 +1,5 @@
 import express from 'express';
-import { submitOnboarding, checkApplicationStatus, getSupplierInquiries, updateSupplierProfile, getUnreadInquiryCount, respondToInquiry } from '../controllers/supplierController';
+import { submitOnboarding, checkApplicationStatus, getSupplierInquiries, updateSupplierProfile, getUnreadInquiryCount, respondToInquiry, sendOnboardingOtp, verifyOnboardingOtp } from '../controllers/supplierController';
 import { uploadSupplierFiles } from '../config/multer';
 import { uploadImages } from '../config/multer'; // For logo (Cloudinary)
 import { supplierAuth } from '../middleware/auth';
@@ -12,12 +12,27 @@ const uploadMixed = uploadSupplierFiles.fields([
   { name: 'pan', maxCount: 1 },
   { name: 'bankProof', maxCount: 1 },
   { name: 'businessLicense', maxCount: 1 },
-  { name: 'aadhaar', maxCount: 1 }
+  { name: 'aadhaar', maxCount: 1 },
+  { name: 'udyam', maxCount: 1 },
+  { name: 'addressProof', maxCount: 1 },
+  { name: 'shopLicense', maxCount: 1 },
+  { name: 'incorporationCertificate', maxCount: 1 },
+  { name: 'llpAgreement', maxCount: 1 },
+  { name: 'partnerDocs', maxCount: 1 },
+  { name: 'partnerResolution', maxCount: 1 },
+  { name: 'partnerList', maxCount: 1 },
+  { name: 'moaAoa', maxCount: 1 },
+  { name: 'directorDocs', maxCount: 1 },
+  { name: 'boardResolution', maxCount: 1 },
+  { name: 'shareholderList', maxCount: 1 }
 ]);
 
 const router = express.Router();
 
 // Public routes
+router.post('/otp/send', sendOnboardingOtp);
+router.post('/otp/verify', verifyOnboardingOtp);
+
 router.post(
   '/submit',
   uploadMixed,
